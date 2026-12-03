@@ -94,6 +94,7 @@ async def hls_proxy(request: Request, u: str = Query(...), sig: str = Query(...)
         raise HTTPException(status_code=400, detail={"code": "bad_token", "message": "播放列表链接无效"}) from None
     _validate(url, sig, settings.secret_key)
     client = _client(request)
+    upstream = None
     try:
         upstream = await client.open_media(url)
         raw = await upstream.aread()

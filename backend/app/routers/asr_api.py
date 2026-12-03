@@ -361,6 +361,9 @@ async def upload_audio(
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(request: Request, job_id: str):
+    job = _store(request).get_job(job_id)
+    if not job or job.get("kind") != "asr":
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
     ok = request.app.state.jobs.cancel(job_id)
     return {"ok": ok}
 
@@ -369,7 +372,7 @@ async def cancel_job(request: Request, job_id: str):
 async def delete_job(request: Request, job_id: str):
     store = _store(request)
     job = store.get_job(job_id)
-    if not job:
+    if not job or job.get("kind") != "asr":
         raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
     request.app.state.jobs.cancel(job_id)
     settings = _settings(request)
@@ -384,6 +387,7 @@ async def delete_job(request: Request, job_id: str):
         ".translated.vtt",
         ".translated.ass",
         ".translated.txt",
+        ".translated.json",
     ):
         (base / f"{job_id}{suffix}").unlink(missing_ok=True)
     (Path(settings.download_dir) / f"srcaudio-{job_id}.mp3").unlink(missing_ok=True)
@@ -394,6 +398,9 @@ async def delete_job(request: Request, job_id: str):
 @router.get("/jobs/{job_id}/events")
 async def job_events(request: Request, job_id: str):
     store = _store(request)
+    job = store.get_job(job_id)
+    if not job or job.get("kind") != "asr":
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
 
     async def stream():
         last: str = ""
@@ -484,21 +491,20 @@ def _lang_text(langs: Any) -> str:
     return str(langs or "")
 
 
-def _local_model_status(module, model_id: str) -> dict[str, Any]:
+def _local_model_status(module, model_id: str, data_dir: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     installed = False
-    path = ""
     try:
-        path = str(module.model_dir(model_id))
-        installed = bool(module.is_model_ready(model_id))
+        installed = bool(module.is_model_ready(model_id, data_dir))
     except Exception:
         installed = False
-    return {"installed": installed, "path": path}
+    return {"installed": installed, "path": f"data/models/asr/{model_id}" if installed else ""}
 
 
 @router.get("/local-models", description="本地模型清单：是否已下载、体积、下载目录，以及 GitHub 加速镜像的生效方式。")
 async def local_models(request: Request):
 
     module = _local_models_module()
+    settings = _settings(request)
     items = []
     for item in module.CATALOG:
         model_id = getattr(item, "id", "") or item.get("id", "")
@@ -511,11 +517,11 @@ async def local_models(request: Request):
             "note": getattr(item, "note", "") or item.get("note", ""),
             "url": getattr(item, "url", "") or item.get("url", ""),
         }
-        entry.update(_local_model_status(module, model_id))
+        entry.update(_local_model_status(module, model_id, settings.data_dir))
         items.append(entry)
     return {
         "items": items,
-        "dir": str(module.models_root()),
+        "dir": "data/models/asr",
         "ghProxy": os.environ.get("BILIDOCK_GH_PROXY", "") or "auto",
     }
 
@@ -525,13 +531,14 @@ async def local_model_job(request: Request, job_id: str):
     job = _store(request).get_job(job_id)
     if not job or job.get("kind") != "asr-model":
         raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
-    return job
+    return _trim(job)
 
 
 @router.post("/local-models/download", description="下载并解压一个本地模型；返回任务 id，前端按进度轮询。")
 async def download_local_model(request: Request, payload: LocalModelPayload):
 
     module = _local_models_module()
+    settings = _settings(request)
     model_id = (payload.model or "").strip()
     known = {(getattr(item, "id", "") or item.get("id", "")) for item in module.CATALOG}
     if model_id not in known:
@@ -542,13 +549,14 @@ async def download_local_model(request: Request, payload: LocalModelPayload):
 
     def run(ctx, data):
         def report(frac: float, stage: str) -> None:
+            ctx.check()
             ctx.store.update_job(ctx.job_id, progress=max(0.0, min(0.99, float(frac))), stage=stage)
 
         try:
-            path = module.ensure_model(data["model"], progress=report)
+            module.ensure_model(data["model"], progress=report, data_dir=settings.data_dir)
         except Exception as exc:
             raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
-        return {"model": data["model"], "path": str(path)}
+        return {"model": data["model"], "path": "data/models/asr/" + data["model"]}
 
     job = request.app.state.jobs.submit("asr-model", {"model": model_id}, run)
     return job

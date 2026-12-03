@@ -28,3 +28,17 @@ def test_formats_cid_is_optional():
     params = spec["paths"]["/api/video/{bvid}/formats"]["get"]["parameters"]
     cid = next(item for item in params if item["name"] == "cid")
     assert cid["required"] is False
+
+
+def test_openapi_validation_errors_match_runtime_envelope():
+    spec = create_app().openapi()
+    error_schema = spec["components"]["schemas"]["ErrorEnvelope"]
+    assert "HTTPValidationError" not in spec["components"]["schemas"]
+    assert error_schema["properties"]["error"]["required"] == ["code", "message"]
+    for path_item in spec["paths"].values():
+        for operation in path_item.values():
+            if not isinstance(operation, dict) or "422" not in operation.get("responses", {}):
+                continue
+            response = operation["responses"]["422"]
+            assert response["description"] == "请求参数不正确"
+            assert response["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/ErrorEnvelope"}

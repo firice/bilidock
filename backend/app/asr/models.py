@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import tarfile
 from collections.abc import Callable
@@ -167,7 +168,21 @@ def _brief(exc: BaseException) -> str:
     return text if len(text) <= 160 else text[:157] + "…"
 
 
-def _stream_to_file(candidate: str, dest: Path, *, progress: Progress | None) -> None:
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stream_to_file(
+    candidate: str,
+    dest: Path,
+    *,
+    progress: Progress | None,
+    expected_sha256: str = "",
+) -> None:
     part = dest.with_name(dest.name + ".part")
     part.unlink(missing_ok=True)
     try:
@@ -196,6 +211,12 @@ def _stream_to_file(candidate: str, dest: Path, *, progress: Progress | None) ->
     except Exception:
         part.unlink(missing_ok=True)
         raise
+    want = (expected_sha256 or "").strip().lower()
+    if want:
+        actual = _sha256(dest)
+        if actual != want:
+            dest.unlink(missing_ok=True)
+            raise ModelError(f"sha256 校验失败（实际 {actual[:16]}…，期望 {want[:16]}…）")
     if progress:
         try:
             size_mb = dest.stat().st_size / 1048576
@@ -211,13 +232,15 @@ def download(
     progress: Progress | None = None,
     proxy: str = "",
     expected_size: int | None = None,
+    expected_sha256: str = "",
 ) -> Path:
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file():
         size = dest.stat().st_size
-        if size > 0 and (expected_size is None or size == expected_size):
+        hash_ok = not expected_sha256 or _sha256(dest) == expected_sha256.strip().lower()
+        if size > 0 and hash_ok and (expected_size is None or size == expected_size):
             if progress:
                 progress(1.0, "文件已存在，跳过下载")
             return dest
@@ -231,7 +254,7 @@ def download(
             channel = "直连 GitHub" if index == total and total > 1 else f"加速通道 {index}/{total}"
             progress(0.0, f"{channel}：连接中…")
         try:
-            _stream_to_file(candidate, dest, progress=progress)
+            _stream_to_file(candidate, dest, progress=progress, expected_sha256=expected_sha256)
             return dest
         except Exception as exc:
             errors.append(f"{_short_url(candidate)} → {_brief(exc)}")
@@ -257,7 +280,8 @@ def download_fast(
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file():
         size = dest.stat().st_size
-        if size > 0 and (expected_size is None or size == expected_size):
+        hash_ok = not expected_sha256 or _sha256(dest) == expected_sha256.strip().lower()
+        if size > 0 and hash_ok and (expected_size is None or size == expected_size):
             if progress:
                 progress(1.0, "文件已存在，跳过下载")
             return dest
@@ -283,7 +307,14 @@ def download_fast(
         fastdl.cleanup_parts(dest)
         if progress:
             progress(0.0, "高速通道失败，退回顺序镜像下载…")
-        return download(url, dest, progress=progress, proxy=proxy, expected_size=expected_size)
+        return download(
+            url,
+            dest,
+            progress=progress,
+            proxy=proxy,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+        )
 
     if expected_size and report.bytes_total and report.bytes_total != expected_size:
         raise ModelError(f"下载大小不符（{report.bytes_total}/{expected_size} 字节）")

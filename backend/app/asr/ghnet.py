@@ -39,13 +39,12 @@ PLAIN_DNS_SERVERS: tuple[tuple[str, str], ...] = (
 DOH_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("阿里 DoH", "https://dns.alidns.com/resolve?name={host}&type=A"),
     ("腾讯 DoH", "https://doh.pub/resolve?name={host}&type=A"),
-    ("阿里 DoH(IP)", "https://223.5.5.5/resolve?name={host}&type=A"),
 )
 
 
-DOT_SERVERS: tuple[tuple[str, str], ...] = (
-    ("阿里 DoT", "223.5.5.5"),
-    ("腾讯 DoT", "1.12.12.12"),
+DOT_SERVERS: tuple[tuple[str, str, str], ...] = (
+    ("阿里 DoT", "223.5.5.5", "dns.alidns.com"),
+    ("腾讯 DoT", "1.12.12.12", "dot.pub"),
 )
 
 _DNS_TIMEOUT = 3.0
@@ -123,12 +122,12 @@ def _query_plain_dns(host: str, server: str, timeout: float = _DNS_TIMEOUT) -> l
         sock.close()
 
 
-def _query_dot(host: str, server: str, timeout: float = _DNS_TIMEOUT) -> list[str]:
+def _query_dot(host: str, server: str, sni: str, timeout: float = _DNS_TIMEOUT) -> list[str]:
     context = ssl_context()
     try:
         with (
             socket.create_connection((server, 853), timeout=timeout) as raw,
-            context.wrap_socket(raw, server_hostname="dns.alidns.com") as tls,
+            context.wrap_socket(raw, server_hostname=sni) as tls,
         ):
             message = _build_query(host)
             tls.sendall(struct.pack(">H", len(message)) + message)
@@ -188,8 +187,8 @@ def _collect(host: str, timeout: float) -> list[str]:
             jobs.append(pool.submit(_query_plain_dns, host, server, timeout))
         for _name, endpoint in DOH_ENDPOINTS:
             jobs.append(pool.submit(_query_doh, host, endpoint, timeout))
-        for _name, server in DOT_SERVERS:
-            jobs.append(pool.submit(_query_dot, host, server, timeout))
+        for _name, server, sni in DOT_SERVERS:
+            jobs.append(pool.submit(_query_dot, host, server, sni, timeout))
         for job in jobs:
             try:
                 found.extend(job.result(timeout=timeout + 2))

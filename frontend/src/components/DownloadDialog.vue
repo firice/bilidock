@@ -326,7 +326,7 @@ onBeforeUnmount(() => {
                 </option>
               </select>
             </label>
-            <p v-if="!'dash' && ['merged', 'vonly'].includes(state.type)" class="dl-hint">
+            <p v-if="!dash && ['merged', 'vonly'].includes(state.type)" class="dl-hint">
               该视频为单流（durl），会直接保存原始文件。
             </p>
 

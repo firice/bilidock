@@ -8,7 +8,7 @@ import pytest
 from app.asr import llm
 from app.asr.engine import AudioExtractionError, _ffmpeg_path, _split_audio, create_transcriber
 from app.asr.formats import Segment, clip, merge_short, parse_srt, shift, to_srt, to_txt
-from app.downloads import Downloads, safe_filename
+from app.downloads import Downloads, _stream_output_args, safe_filename
 from app.jobs import JobContext, JobManager
 
 
@@ -180,6 +180,23 @@ class TestDownloadHelpers:
         assert "Referer: https://www.bilibili.com/" in headers
         assert "User-Agent:" in headers
         assert "\r\n" in headers
+
+    def test_video_only_mapping_discards_audio_from_muxed_source(self):
+        args = _stream_output_args("vonly", merge_audio=False)
+        assert args[:4] == ["-map", "0:v:0", "-an", "-c:v"]
+        assert "0:a:0?" not in args
+
+    def test_merged_mapping_uses_second_input_audio(self):
+        assert _stream_output_args("merged", merge_audio=True) == [
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+        ]
 
 
 class TestAsrFormats:

@@ -111,6 +111,7 @@ def channels_for(url: str, mirror_prefixes: tuple[str, ...] = ()) -> list[Channe
                     url=parts._replace(netloc=netloc).geturl(),
                     ip=ip,
                     host=host,
+                    direct=True,
                 )
             )
     return out
@@ -176,12 +177,15 @@ def _content_length(client: httpx.Client, channel: Channel) -> int:
         request = client.build_request("GET", channel.url, headers=headers)
         request.extensions.update(extensions)
         response = client.send(request)
-        content_range = response.headers.get("content-range", "")
-        if "/" in content_range:
-            tail = content_range.rsplit("/", 1)[-1].strip()
-            if tail.isdigit():
-                return int(tail)
-        return _as_int(response.headers.get("content-length"))
+        try:
+            content_range = response.headers.get("content-range", "")
+            if "/" in content_range:
+                tail = content_range.rsplit("/", 1)[-1].strip()
+                if tail.isdigit():
+                    return int(tail)
+            return _as_int(response.headers.get("content-length"))
+        finally:
+            response.close()
     except Exception:
         return 0
 
@@ -196,6 +200,7 @@ def _download_segment(
 ) -> None:
     total = segment.end - segment.start + 1
     segment.part.parent.mkdir(parents=True, exist_ok=True)
+    segment.channel = channel.label
     last_error = ""
     for attempt in range(retries):
         have = segment.part.stat().st_size if segment.part.exists() else 0
@@ -222,13 +227,19 @@ def _download_segment(
                         raise httpx.HTTPError("416 Range Not Satisfiable")
                     if response.status_code >= 400:
                         raise httpx.HTTPError(f"HTTP {response.status_code}")
-                    mode = "ab" if have else "wb"
+                    if have and response.status_code != 206:
+                        raise httpx.HTTPError("服务端未返回 206 分片响应")
+                    mode = "ab" if have and response.status_code == 206 else "wb"
+                    if mode == "wb":
+                        segment.done = 0
                     with segment.part.open(mode) as handle:
                         for chunk in response.iter_bytes(256 * 1024):
                             if not chunk:
                                 continue
                             handle.write(chunk)
                             segment.done += len(chunk)
+                            if segment.done > total:
+                                raise httpx.HTTPError("响应超出分片大小")
                             if on_progress:
                                 on_progress(segment)
                 finally:
@@ -315,6 +326,7 @@ def download_parallel(
         segments.append(_Segment(index=index, start=start, end=end, part=parts[index]))
 
     done_bytes = {"value": 0}
+    progress_started = time.monotonic()
     lock = threading.Lock()
 
     def on_progress(segment: _Segment) -> None:
@@ -323,9 +335,11 @@ def download_parallel(
             current = done_bytes["value"]
         if progress:
             fraction = min(0.99, current / total)
+            elapsed = max(time.monotonic() - progress_started, 0.001)
+            speed = current / 1048576 / elapsed
             progress(
                 fraction,
-                f"下载中 {fraction * 100:.0f}%（{current / 1048576:.1f}/{total / 1048576:.1f} MB，{segment.channel}）",
+                f"下载中 {fraction * 100:.0f}%（{current / 1048576:.1f}/{total / 1048576:.1f} MB，{speed:.1f} MB/s，{segment.channel}）",
             )
 
     if progress:
@@ -339,15 +353,32 @@ def download_parallel(
     for round_no in range(attempts):
         if not pending:
             break
+        assignments = [(segment, usable[(round_no + offset) % len(usable)]) for offset, segment in enumerate(pending)]
         failed: list[_Segment] = []
-        for offset, segment in enumerate(pending):
-            lane = usable[(round_no + offset) % len(usable)]
-            try:
-                _download_segment(segment, lane, timeout=timeout, retries=1, on_progress=on_progress)
-            except Exception as exc:
-                segment.error = str(exc)
-                errors.append(f"{lane.label} → {exc}")
-                failed.append(segment)
+        workers = min(len(assignments), max(1, int(threads) * len(usable)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (
+                    segment,
+                    lane,
+                    pool.submit(
+                        _download_segment,
+                        segment,
+                        lane,
+                        timeout=timeout,
+                        retries=1,
+                        on_progress=on_progress,
+                    ),
+                )
+                for segment, lane in assignments
+            ]
+            for segment, lane, future in futures:
+                try:
+                    future.result()
+                except Exception as exc:
+                    segment.error = str(exc)
+                    errors.append(f"{lane.label} → {exc}")
+                    failed.append(segment)
         pending = failed
 
     for segment in pending:

@@ -14,9 +14,10 @@ if [ "$(id -u)" = "0" ]; then
 
     chown "$APP_UID:$APP_GID" /app 2>/dev/null || true
     if command -v setpriv >/dev/null 2>&1; then
-        exec setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups "$@"
+        exec setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups -- "$@"
     fi
-    exec su -s /bin/sh -c "exec \$*" "$APP_USER"
+    echo "setpriv is required to drop privileges" >&2
+    exit 126
 fi
 
 exec "$@"

@@ -462,6 +462,34 @@ async def test_formats_exposes_progressive_single_file(app, api):
     assert "bilivideo" not in progressive["url"]
 
 
+async def test_sponsor_segments_normalize_and_filter_upstream_data():
+    class SponsorClient:
+        async def get_json(self, *args, **kwargs):
+            return [
+                {"segment": [10, 20], "category": "sponsor"},
+                {"segment": [20, 20], "category": "empty"},
+                {"segment": [-1, 4], "category": "negative"},
+                {"segment": ["bad", 8], "category": "bad"},
+                {"segment": [30, float("inf")], "category": "infinite"},
+                "invalid",
+            ]
+
+    result = await video_service.get_sponsor_segments(SponsorClient(), BV)
+    assert result == [{"start": 10.0, "end": 20.0, "category": "sponsor"}]
+
+
+async def test_sponsor_segments_timeout_returns_empty():
+    class SlowClient:
+        async def get_json(self, *args, **kwargs):
+            import asyncio
+
+            await asyncio.sleep(5.1)
+            return [{"segment": [1, 2]}]
+
+    result = await video_service.get_sponsor_segments(SlowClient(), BV)
+    assert result == []
+
+
 async def test_formats_keeps_working_when_no_progressive_stream(app, api):
     stub = (
         StubClient()

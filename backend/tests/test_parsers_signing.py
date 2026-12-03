@@ -93,6 +93,11 @@ class TestParsers:
         assert item["owner"]["name"] == "UP"
         assert item["owner"]["avatar"].startswith("/img?u=")
 
+    def test_video_item_from_archive_uses_numeric_id_without_goto(self):
+        item = video_item_from_archive({"id": 80433022, "title": "视频"})
+        assert item["aid"] == 80433022
+        assert item["bvid"] == "BV1GJ411x7h7"
+
     def test_live_item_normalises_room_fields(self):
         item = live_item(
             {
@@ -143,10 +148,14 @@ class TestClientHelpers:
         assert parse_int(None) == 0
         assert parse_int("abc", -1) == -1
 
-    def test_human_duration(self):
+    def test_human_duration_and_formatting(self):
         assert human_duration(0) == "00:00"
         assert human_duration(65) == "01:05"
         assert human_duration(3725) == "1:02:05"
+        assert parse_int("42") == 42
+        assert parse_int(42.9) == 42
+        assert parse_int(None) == 0
+        assert parse_int("abc", -1) == -1
 
     def test_av_bv_conversion_roundtrip(self):
         bvid = av2bv(80433022)
@@ -217,6 +226,17 @@ class TestMediaToken:
 
     def test_allowlist_covers_cdn_suffixes(self):
         assert "hdslb.com" in ALLOWED_MEDIA_HOSTS
+        for raw in (
+            "https://i0.hdslb.com/bfs/archive/a.jpg",
+            "https://archive.biliimg.com/bfs/archive/b.jpg",
+            "https://archive.bilibiliimg.com/bfs/archive/c.jpg",
+        ):
+            path = image_proxied(raw)
+            assert path.startswith("/img?u=")
+            assert is_allowed(decode(path.split("u=", 1)[1]))
+        assert is_allowed("https://sub.i0.hdslb.com/a.jpg")
+        assert not is_allowed("https://hdslb.com.evil.com/a.jpg")
+        assert not is_allowed("ftp://i0.hdslb.com/a.jpg")
 
 
 class TestLinkHandler:

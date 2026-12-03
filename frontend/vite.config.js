@@ -3,7 +3,6 @@ import vue from '@vitejs/plugin-vue'
 
 const BACKEND = 'http://127.0.0.1:8088'
 
-// 开发环境代理：/api、/media、/img、/ws 全部转发到后端，构建产物与后端同源
 export default defineConfig({
   plugins: [vue()],
   server: {

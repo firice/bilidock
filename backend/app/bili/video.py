@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -836,16 +837,26 @@ async def get_subtitles(
 
 async def get_sponsor_segments(client: BiliClient, bvid: str) -> list[dict[str, Any]]:
     try:
-        payload = await client.get_json(SPONSOR_URL, params={"videoID": bvid}, what="空降助手")
+        payload = await asyncio.wait_for(
+            client.get_json(SPONSOR_URL, params={"videoID": bvid}, what="空降助手"),
+            timeout=5.0,
+        )
     except Exception:
         return []
     if not isinstance(payload, list):
         return []
     out = []
-    for seg in payload:
+    for seg in payload[:100]:
+        if not isinstance(seg, dict):
+            continue
         segment = seg.get("segment") or []
-        if len(segment) == 2:
-            out.append(
-                {"start": float(segment[0]), "end": float(segment[1]), "category": seg.get("category") or "sponsor"}
-            )
+        if len(segment) != 2:
+            continue
+        try:
+            start, end = float(segment[0]), float(segment[1])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            continue
+        out.append({"start": start, "end": end, "category": str(seg.get("category") or "sponsor")[:80]})
     return out

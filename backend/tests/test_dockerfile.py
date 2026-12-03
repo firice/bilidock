@@ -1,11 +1,3 @@
-"""Dockerfile 与入口脚本的静态自检（离线）。
-
-主要防两类低级错误：
-
-1. 续行符后面接空行或没缩进 —— Docker 会直接报 parse error，镜像根本构建不出来；
-2. 入口脚本的语法错误。
-"""
-
 from __future__ import annotations
 
 import re
@@ -79,11 +71,49 @@ def test_entrypoint_script_is_valid_shell():
     assert proc.returncode == 0, proc.stderr
 
 
+def test_dockerfile_requires_frozen_frontend_lockfile():
+    text = (ROOT / "Dockerfile").read_text()
+    assert "pnpm install --frozen-lockfile" in text
+    assert "--no-frozen-lockfile" not in text
+
+
+def test_entrypoint_preserves_arguments_without_unsafe_fallback():
+    text = (ROOT / "docker" / "entrypoint.sh").read_text()
+    assert 'setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups -- "$@"' in text
+    assert "exec " + chr(92) + "$*" not in text
+
+
 def test_compose_exposes_the_host_port():
     import yaml
 
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
-    ports = compose["services"]["bilidock"]["ports"]
+    service = compose["services"]["bilidock"]
+    ports = service["ports"]
     assert ports, "compose 必须映射端口"
     mapping = ports[0] if isinstance(ports, list) else ports
     assert ":8080" in mapping, f"容器端口应为 8080: {mapping}"
+    assert service["image"]
+    assert service["volumes"] == ["./data:/data"]
+    assert service["healthcheck"]["test"][-1].endswith("/api/health")
+
+
+def test_compose_build_override_only_changes_image_and_build():
+    import yaml
+
+    override = yaml.safe_load((ROOT / "docker-compose.build.yml").read_text())["services"]["bilidock"]
+    assert override == {
+        "image": "bilidock:local",
+        "build": {"context": ".", "dockerfile": "Dockerfile"},
+    }
+
+
+def test_compose_gpu_override_only_adds_gpu_settings():
+    import yaml
+
+    override = yaml.safe_load((ROOT / "docker-compose.gpu.yml").read_text())["services"]["bilidock"]
+    assert override["environment"] == {
+        "BILIDOCK_ASR_DEVICE": "cuda",
+        "BILIDOCK_ASR_COMPUTE_TYPE": "float16",
+    }
+    device = override["deploy"]["resources"]["reservations"]["devices"][0]
+    assert device == {"driver": "nvidia", "count": 1, "capabilities": ["gpu"]}

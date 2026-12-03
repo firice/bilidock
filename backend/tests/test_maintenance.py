@@ -39,7 +39,11 @@ class TestStorage:
         assert items["downloads"]["bytes"] == 1024
         assert items["subtitles"]["count"] == 1
         assert items["cache"]["bytes"] == 512
-        assert data["dataDir"].endswith("data")
+        assert data["dataDir"] == "服务端数据目录"
+        assert not data["dataDir"].startswith(("/", "\\"))
+        assert "/" not in data["dataDir"]
+        assert data["database"]["path"] == settings.database_path.name
+        assert "/" not in data["database"]["path"]
         assert data["totalBytes"] > 0
         assert data["database"]["bytes"] > 0
         for item in data["items"]:

@@ -81,7 +81,7 @@ function toggleAutoPlay(event) {
 function playQueued(item) {
   if (!item || !item.bvid || item.bvid === bvid.value) return
   setCurrent(item.bvid)
-  router.push('/video/' + item.bvid)
+  router.push({ name: 'video', params: { bvid: item.bvid } })
 }
 
 function removeQueued(index) {

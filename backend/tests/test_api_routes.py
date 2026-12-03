@@ -6,6 +6,13 @@ import pytest
 from app.media_token import image_proxied
 
 
+async def test_bili_routes_reject_invalid_playlist_and_empty_search(api: httpx.AsyncClient):
+    playlist = await api.get("/api/playlist/fav/not-an-id")
+    assert playlist.status_code == 422
+    search = await api.get("/api/search", params={"q": "   "})
+    assert search.status_code == 422
+
+
 async def test_health_reports_capabilities(api: httpx.AsyncClient):
     response = await api.get("/api/health")
     assert response.status_code == 200
@@ -129,6 +136,21 @@ async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, setting
     response = await api.get(tampered)
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "bad_signature"
+
+
+async def test_hls_proxy_returns_502_when_upstream_connect_fails(api: httpx.AsyncClient, app, settings, monkeypatch):
+    from app.media_token import proxied
+
+    async def fail_open_media(*args, **kwargs):
+        raise httpx.ConnectError("reset")
+
+    monkeypatch.setattr(app.state.bili, "open_media", fail_open_media, raising=False)
+    response = await api.get(
+        proxied("https://cn-xxx.bilivideo.com/video.m3u8", settings.secret_key, endpoint="/media/hls")
+    )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream"
 
 
 async def test_media_proxy_rejects_foreign_host(api: httpx.AsyncClient, settings):

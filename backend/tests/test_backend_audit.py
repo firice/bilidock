@@ -324,6 +324,47 @@ def test_download_target_path_rejects_traversal(settings, store):
         downloads._target_path("../escaped.mp4")
 
 
+def test_hls_session_cleanup_reaps_process_and_closes_stderr(settings, store, tmp_path):
+    downloads = Downloads(settings, None, store, None)
+    workdir = tmp_path / "capture"
+    workdir.mkdir()
+    (workdir / "seg00000.ts").write_bytes(b"segment")
+
+    class Stderr:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Proc:
+        def __init__(self, stderr):
+            self.returncode = None
+            self.stderr = stderr
+            self.killed = False
+            self.waited = False
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return self.returncode
+
+    stderr = Stderr()
+    proc = Proc(stderr)
+    downloads._drop_session({"dir": workdir, "proc": proc})
+
+    assert proc.killed is True
+    assert proc.waited is True
+    assert stderr.closed is True
+    assert not workdir.exists()
+
+
 async def test_cast_playlist_respawns_after_failed_capture(api, app, monkeypatch):
     service = app.state.cast
     key = "BV1xx411c7mD.3.80"

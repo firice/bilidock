@@ -50,7 +50,7 @@ async def feed_popular(request: Request, page: int = Query(1, ge=1, le=50)):
 
 
 @router.get("/feed/ranking")
-async def feed_ranking(request: Request, rid: int = 0):
+async def feed_ranking(request: Request, rid: int = Query(0, ge=0, le=9999)):
     return await feed_service.ranking(_bili(request), rid)
 
 
@@ -68,6 +68,9 @@ async def search(
     order: str = "",
     duration: str = "",
 ):
+    q = q.strip()
+    if not q:
+        raise HTTPException(status_code=422, detail={"code": "empty_query", "message": "搜索关键词不能为空"})
     return await search_service.search(_bili(request), q, kind=type, page=page, order=order, duration=duration)
 
 
@@ -685,16 +688,24 @@ async def playlist_detail(
     page: int = Query(1, ge=1, le=200),
 ):
     client = _bili(request)
+    try:
+        playlist_id = int(pid)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422, detail={"code": "invalid_playlist_id", "message": "收藏夹 ID 无效"}
+        ) from exc
+    if playlist_id <= 0:
+        raise HTTPException(status_code=422, detail={"code": "invalid_playlist_id", "message": "收藏夹 ID 无效"})
     if kind == "fav":
-        return await playlist_service.get_fav(client, int(pid), page)
+        return await playlist_service.get_fav(client, playlist_id, page)
     if kind == "season":
         if not mid:
             raise HTTPException(status_code=400, detail={"code": "missing_mid", "message": "缺少 UP 主 ID"})
-        return await playlist_service.get_season(client, mid, int(pid), page)
+        return await playlist_service.get_season(client, mid, playlist_id, page)
     if kind == "series":
         if not mid:
             raise HTTPException(status_code=400, detail={"code": "missing_mid", "message": "缺少 UP 主 ID"})
-        return await playlist_service.get_series(client, mid, int(pid), page)
+        return await playlist_service.get_series(client, mid, playlist_id, page)
     raise HTTPException(status_code=404, detail={"code": "not_found", "message": "未知的收藏夹类型"})
 
 

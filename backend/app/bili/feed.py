@@ -84,8 +84,12 @@ async def live_recommend(client: BiliClient) -> dict[str, Any]:
         what="直播推荐",
     )
     data = payload.get("data") or []
+    if isinstance(data, dict):
+        data = data.get("list") or data.get("rooms") or []
     items = []
     for raw in data:
+        if not isinstance(raw, dict):
+            continue
         room = {
             "room_id": raw.get("roomid"),
             "title": raw.get("title"),

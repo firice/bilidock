@@ -12,7 +12,9 @@ async def test_local_models_endpoint_lists_catalog(api: httpx.AsyncClient):
     ids = [item["id"] for item in data["items"]]
     assert "sensevoice" in ids and "paraformer" in ids
     assert all({"installed", "sizeMb", "label"} <= set(item) for item in data["items"])
-    assert data["dir"].endswith("models/asr")
+    assert data["dir"] == "data/models/asr"
+    assert "/" not in data["dir"] or data["dir"] == "data/models/asr"
+    assert all(not str(item.get("path", "")).startswith(("/", "\\")) for item in data["items"])
 
 
 async def test_local_model_download_rejects_unknown(api: httpx.AsyncClient):
@@ -45,6 +47,8 @@ async def test_local_model_download_returns_job(api: httpx.AsyncClient, monkeypa
         await asyncio.sleep(0.05)
     assert info.get("status") == "done"
     assert called["model"] == "paraformer"
+    assert info["result"]["path"] == "data/models/asr/paraformer"
+    assert not info["result"]["path"].startswith(("/", "\\"))
 
 
 async def test_local_model_job_missing_returns_404(api: httpx.AsyncClient):

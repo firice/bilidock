@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any
 
 import httpx
@@ -62,6 +63,16 @@ def safe_filename(name: str, fallback: str = "bilibili") -> str:
 
 def safe_bvid(bvid: str) -> str:
     return safe_filename(bvid, "video")
+
+
+def _stream_output_args(mode: str, merge_audio: bool) -> list[str]:
+    if merge_audio:
+        return ["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart"]
+    if mode == "audio":
+        return ["-vn", "-c:a", "copy"]
+    if mode == "vonly":
+        return ["-map", "0:v:0", "-an", "-c:v", "copy", "-movflags", "+faststart"]
+    return ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]
 
 
 class Downloads:
@@ -353,6 +364,25 @@ class Downloads:
         }
 
     def _drop_session(self, session: dict[str, Any]) -> None:
+        proc = session.get("proc")
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except (TimeoutExpired, OSError, ValueError, AttributeError):
+                pass
+            stderr = getattr(proc, "stderr", None)
+            if stderr is not None:
+                try:
+                    close = getattr(stderr, "close", None)
+                    if close is not None:
+                        close()
+                except (OSError, ValueError):
+                    pass
         raw = str(session.get("dir") or "")
         if not raw:
             return
@@ -542,11 +572,7 @@ class Downloads:
         cmd += ["-headers", headers, "-i", chosen["rawUrl"]]
         if merge_audio:
             cmd += ["-headers", headers, "-i", audio["rawUrl"]]
-            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart"]
-        elif mode == "audio":
-            cmd += ["-vn", "-c:a", "copy"]
-        else:
-            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]
+        cmd += _stream_output_args(mode, merge_audio)
         cmd += ["-f", "mp4" if suffix == "mp4" else "ipod", str(tmp)]
 
         duration = max(1, int(play.get("duration") or 0))

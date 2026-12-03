@@ -110,6 +110,41 @@ def create_app() -> FastAPI:
     )
 
     app.openapi_version = "3.0.3"
+
+    def openapi_with_error_envelope():
+        schema = FastAPI.openapi(app)
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        components["ErrorEnvelope"] = {
+            "type": "object",
+            "required": ["error"],
+            "properties": {
+                "error": {
+                    "type": "object",
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                        "message": {"type": "string"},
+                    },
+                }
+            },
+        }
+        error_ref = {"$ref": "#/components/schemas/ErrorEnvelope"}
+        for path_item in schema.get("paths", {}).values():
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                response = operation.get("responses", {}).get("422")
+                if response is not None:
+                    operation["responses"]["422"] = {
+                        "description": "请求参数不正确",
+                        "content": {"application/json": {"schema": error_ref}},
+                    }
+        components.pop("HTTPValidationError", None)
+        components.pop("ValidationError", None)
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = openapi_with_error_envelope
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,

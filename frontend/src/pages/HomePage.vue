@@ -10,7 +10,7 @@ import VideoGrid from '../components/VideoGrid.vue'
 import InfiniteSentinel from '../components/InfiniteSentinel.vue'
 import SectionHeader from '../components/SectionHeader.vue'
 import { api, isAborted } from '../api'
-import { store, toast } from '../store'
+import { loadHistory, store, toast } from '../store'
 import { formatCount, formatDuration } from '../utils/format'
 import { filterItems } from '../utils/filter'
 
@@ -111,7 +111,7 @@ watch(
 )
 
 onMounted(() => {
-  if (!store.history.length && !store.historyLoading) store.loadHistory()
+  if (!store.history.length && !store.historyLoading) loadHistory()
 })
 
 function openContinue(item) {

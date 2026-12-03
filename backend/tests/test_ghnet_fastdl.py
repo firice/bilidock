@@ -14,7 +14,7 @@ def test_resolve_host_ips_merges_sources_and_filters_ipv4(monkeypatch: pytest.Mo
     monkeypatch.setattr(ghnet, "_system_ips", lambda host: ["1.1.1.1", "1.1.1.1"])
     monkeypatch.setattr(ghnet, "_query_plain_dns", lambda host, server, timeout=0: ["2.2.2.2"])
     monkeypatch.setattr(ghnet, "_query_doh", lambda host, endpoint, timeout=0: ["3.3.3.3"])
-    monkeypatch.setattr(ghnet, "_query_dot", lambda host, server, timeout=0: ["4.4.4.4"])
+    monkeypatch.setattr(ghnet, "_query_dot", lambda host, server, sni, timeout=0: ["4.4.4.4"])
 
     ips = ghnet.resolve_host_ips("github.com")
 
@@ -25,7 +25,7 @@ def test_resolve_host_ips_returns_empty_when_all_sources_fail(monkeypatch: pytes
     monkeypatch.setattr(ghnet, "_system_ips", lambda host: [])
     monkeypatch.setattr(ghnet, "_query_plain_dns", lambda host, server, timeout=0: [])
     monkeypatch.setattr(ghnet, "_query_doh", lambda host, endpoint, timeout=0: [])
-    monkeypatch.setattr(ghnet, "_query_dot", lambda host, server, timeout=0: [])
+    monkeypatch.setattr(ghnet, "_query_dot", lambda host, server, sni, timeout=0: [])
 
     assert ghnet.resolve_host_ips("github.com") == []
 
@@ -34,7 +34,7 @@ def test_resolve_host_ips_rejects_ipv6(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(ghnet, "_system_ips", lambda host: ["2606:50c0:8000::154"])
     monkeypatch.setattr(ghnet, "_query_plain_dns", lambda host, server, timeout=0: [])
     monkeypatch.setattr(ghnet, "_query_doh", lambda host, endpoint, timeout=0: [])
-    monkeypatch.setattr(ghnet, "_query_dot", lambda host, server, timeout=0: [])
+    monkeypatch.setattr(ghnet, "_query_dot", lambda host, server, sni, timeout=0: [])
 
     assert ghnet.resolve_host_ips("github.com") == []
 
@@ -248,7 +248,60 @@ def test_channels_for_includes_mirrors_direct_and_ip_variants(monkeypatch: pytes
 
     assert names[0] == "镜像 https://mirror.example"
     assert "直连" in names
-    assert any("直连+IP" in name for name in names)
+    ip_channel = next(ch for ch in channels if "直连+IP" in ch.name)
+    assert ip_channel.direct is True
+    assert ip_channel.host == "github.com"
+    assert ip_channel.ip == "1.1.1.1"
+
+
+def test_content_length_closes_response(monkeypatch: pytest.MonkeyPatch):
+    closed = []
+
+    class Response:
+        status_code = 206
+        headers = {"content-range": "bytes 0-0/123"}
+
+        def close(self):
+            closed.append(True)
+
+    class Client:
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers or {})
+
+        def send(self, request):
+            return Response()
+
+    assert fastdl._content_length(Client(), fastdl.Channel("x", "https://x.example/a")) == 123
+    assert closed == [True]
+
+
+def test_resumed_segment_rejects_full_200_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    payload = b"0123456789" * 10
+    dest = tmp_path / "model.bin"
+    parts = dest.with_name(dest.name + ".parts")
+    parts.mkdir()
+    (parts / "part-000").write_bytes(payload[:10])
+
+    class Response:
+        status_code = 200
+        headers = {"content-length": str(len(payload))}
+
+        def iter_bytes(self, size=0):
+            yield payload
+
+        def close(self):
+            return None
+
+    def handler(request):
+        return Response()
+
+    monkeypatch.setattr(fastdl, "channels_for", lambda url, prefixes=(): [fastdl.Channel("only", url)])
+    monkeypatch.setattr(fastdl, "rank_channels", lambda channels, timeout=0: [(channels[0], 1.0)])
+    _patch_client(monkeypatch, handler)
+
+    with pytest.raises(RuntimeError, match="206"):
+        fastdl.download_parallel("https://github.com/x", dest, threads=1, lanes=1, retries=1)
+    assert not dest.exists()
 
 
 def test_download_parallel_falls_back_to_next_channel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -327,13 +380,14 @@ def test_download_fast_falls_back_to_plain_download(monkeypatch: pytest.MonkeyPa
 
     def fake_download(url, dest, **kwargs):
         calls.append(url)
+        assert kwargs["expected_sha256"] == "ab" * 32
         Path(dest).write_bytes(b"ok")
         return Path(dest)
 
     monkeypatch.setattr(models, "download", fake_download)
 
     dest = tmp_path / "model.bin"
-    assert models.download_fast("https://github.com/a", dest) == dest
+    assert models.download_fast("https://github.com/a", dest, expected_sha256="ab" * 32) == dest
     assert calls
 
 

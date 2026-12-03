@@ -172,9 +172,9 @@ async def storage(request: Request):
     db = Path(settings.database_path).resolve() if settings.database_path else None
     total = _dir_stats(data_dir)["bytes"]
     return {
-        "dataDir": str(data_dir),
+        "dataDir": "服务端数据目录",
         "database": {
-            "path": str(db) if db else None,
+            "path": db.name if db else None,
             "bytes": db.stat().st_size if db and db.exists() else 0,
         },
         "totalBytes": total,
@@ -235,7 +235,6 @@ async def reset_webview(request: Request):
 async def factory_reset(request: Request, payload: FactoryResetPayload | None = None):
 
     options = payload or FactoryResetPayload()
-    settings = _settings(request)
     store = _store(request)
     scopes = [s for s in ALL_SCOPES if options.keep_downloads is False or s != "downloads"]
     cleared = {scope: _clear_scope(request, scope) for scope in scopes}
@@ -247,7 +246,7 @@ async def factory_reset(request: Request, payload: FactoryResetPayload | None = 
         "ok": True,
         "cleared": cleared,
         "total": sum(cleared.values()),
-        "dataDir": str(Path(settings.data_dir)),
+        "dataDir": "服务端数据目录",
         "message": "已恢复出厂设置",
     }
 

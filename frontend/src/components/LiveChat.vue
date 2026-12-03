@@ -21,7 +21,7 @@ let retryTimer = null
 
 function wsUrl() {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return protocol + '//' + window.location.host + '/ws/live/' + props.roomId
+  return protocol + '//' + window.location.host + '/ws/live/' + encodeURIComponent(String(props.roomId))
 }
 
 function connect() {

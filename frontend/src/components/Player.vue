@@ -362,7 +362,7 @@ function playAutoNext() {
   clearAutoNext()
   if (!target || !target.bvid) return
   setCurrent(target.bvid)
-  router.push('/video/' + target.bvid)
+  router.push({ name: 'video', params: { bvid: target.bvid } })
 }
 
 function cancelAutoNext() {

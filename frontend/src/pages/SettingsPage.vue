@@ -374,7 +374,7 @@ onMounted(() => {
       </p>
 
       <div v-if="storage" class="storage-meta">
-        <span>数据目录 <code>{{ storage.dataDir }}</code></span>
+        <span>数据目录 <code>{{ storage.dataDir || '服务端数据目录' }}</code></span>
         <span>数据库 {{ formatBytes(storage.database.bytes) }}</span>
         <span>已占用 {{ formatBytes(storage.totalBytes) }}</span>
         <span>磁盘可用 {{ formatBytes(storage.freeBytes) }}</span>

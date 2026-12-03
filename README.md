@@ -35,10 +35,10 @@
 ## 快速开始
 
 ```bash
-cp .env.example .env      # 复制一份配置
-docker compose pull       # 拉取镜像
-docker compose up -d      # 启动
-# 打开 http://localhost:3090
+cp .env.example .env
+docker compose pull
+docker compose up -d
+open http://localhost:3090
 ```
 
 数据默认落在仓库目录下的 `./data`，换机器时把整个目录拷过去即可；
@@ -57,10 +57,10 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 本地开发：
 
 ```bash
-make install   # 安装依赖
-make dev       # 后端 :8088 + 前端 :5199
-make test      # 离线测试
-make lint      # 静态检查
+make install
+make dev
+make test
+make lint
 ```
 
 ## 配置
@@ -74,8 +74,8 @@ make lint      # 静态检查
 | `BILIDOCK_SESSDATA` | 空 | B 站登录 Cookie |
 | `BILIDOCK_ASR_PROVIDER` | `xfyun` | 转写引擎 |
 | `BILIDOCK_ASR_MODEL` | `sensevoice` | 离线引擎的模型 |
-| `BILIDOCK_XFYUN_APP_ID` | `100IME` | 讯飞 APPID |
-| `BILIDOCK_OPENAI_BASE_URL` | OpenAI | 兼容 `/v1` 的服务地址 |
+| `BILIDOCK_XFYUN_APP_ID` | 官方 Demo | 讯飞 APPID，可替换为自己的凭据 |
+| `BILIDOCK_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容服务地址 |
 | `BILIDOCK_OPENAI_API_KEY` | 空 | 用 OpenAI 兼容服务时需要 |
 | `BILIDOCK_TRANSLATE_PROVIDER` | `bilibili` | 翻译通道 |
 

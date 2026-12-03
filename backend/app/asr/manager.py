@@ -10,7 +10,7 @@ from .. import media_rules, runtime_settings
 from ..bili import video as video_service
 from ..bili.client import BiliClient
 from ..config import Settings
-from ..jobs import JobContext, JobManager
+from ..jobs import JobContext, JobManager, error_summary
 from ..media_token import is_allowed
 from ..store import Store
 from . import engine as asr_engine
@@ -283,14 +283,14 @@ class AsrManager:
                     }
                     result["translatedFiles"] = tfiles
                 except Exception as exc:
-                    result["translationError"] = str(exc)
+                    result["translationError"] = error_summary(str(exc))
 
             if want_summary:
                 ctx.update(stage="生成摘要", progress=0.96)
                 try:
                     result["summary"] = asyncio.run(asr_llm.summarize(settings, segments, language="zh"))
                 except Exception as exc:
-                    result["summaryError"] = str(exc)
+                    result["summaryError"] = error_summary(str(exc))
 
             ctx.update(stage="完成", progress=0.99, message=f"共 {len(segments)} 条字幕")
             return result

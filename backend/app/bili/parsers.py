@@ -120,11 +120,7 @@ def video_item_from_archive(item: dict[str, Any], *, owner: dict[str, Any] | Non
 
     item = item or {}
     bvid = item.get("bvid") or ""
-    aid = parse_int(
-        item.get("aid") or item.get("id") or item.get("param")
-        if str(item.get("goto") or "") == "av"
-        else item.get("aid")
-    )
+    aid = parse_int(item.get("aid") or item.get("id") or item.get("param"))
     if not bvid and aid:
         try:
             from .client import av2bv

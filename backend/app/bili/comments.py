@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .client import MOBILE_UA, BiliClient, parse_int
@@ -63,13 +64,43 @@ def _user(member: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _pictures(content: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[Any] = []
+    for key in ("pictures", "picture"):
+        value = content.get(key)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                value = []
+        if isinstance(value, dict):
+            value = [value]
+        if isinstance(value, list):
+            candidates.extend(value)
+    for node in content.get("rich_text_nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        node_type = str(node.get("type") or node.get("node_type") or "").lower()
+        attrs = node.get("attrs") or node.get("attribute") or {}
+        if not isinstance(attrs, dict):
+            attrs = {}
+        if "image" in node_type or "picture" in node_type or any(key in node for key in ("url", "img_src", "src")):
+            candidates.append({**attrs, **node})
     out = []
-    for pic in content.get("pictures") or []:
-        src = img(pic.get("img_src"))
-        if src:
-            out.append(
-                {"url": src, "width": parse_int(pic.get("img_width")), "height": parse_int(pic.get("img_height"))}
-            )
+    seen: set[str] = set()
+    for pic in candidates:
+        if not isinstance(pic, dict):
+            continue
+        src = img(pic.get("img_src") or pic.get("url") or pic.get("src") or pic.get("image_url"))
+        if not src or src in seen:
+            continue
+        seen.add(src)
+        out.append(
+            {
+                "url": src,
+                "width": parse_int(pic.get("img_width") or pic.get("width")),
+                "height": parse_int(pic.get("img_height") or pic.get("height")),
+            }
+        )
     return out
 
 

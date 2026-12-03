@@ -356,8 +356,22 @@ watch(() => [props.bvid, props.aid], () => {
           <template v-else-if="replyState[comment.id]">
             <ul v-if="(replies[comment.id] || []).length" class="replies">
               <li v-for="reply in replies[comment.id]" :key="reply.id" class="reply">
-                <span class="reply-name">{{ (reply.user && reply.user.name) || '匿名' }}:</span>
-                <span class="reply-text">{{ reply.content }}</span>
+                <div>
+                  <span class="reply-name">{{ (reply.user && reply.user.name) || '匿名' }}:</span>
+                  <span class="reply-text">{{ reply.content }}</span>
+                </div>
+                <div v-if="reply.pictures && reply.pictures.length" class="reply-pics">
+                  <button
+                    v-for="(pic, index) in reply.pictures"
+                    :key="index"
+                    class="comment-pic"
+                    type="button"
+                    title="点击查看大图"
+                    @click="openLightbox(pic.url, '回复图片')"
+                  >
+                    <img :src="pic.url" alt="回复图片" loading="lazy" />
+                  </button>
+                </div>
               </li>
               <li class="reply-foot">
                 <span v-if="replyState[comment.id].loading" class="reply-count">正在补全回复…</span>
@@ -613,6 +627,16 @@ watch(() => [props.bvid, props.aid], () => {
 }
 .reply-text {
   color: var(--text-2);
+}
+.reply-pics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.reply-pics .comment-pic img {
+  width: 72px;
+  height: 72px;
 }
 .reply-foot {
   display: flex;
