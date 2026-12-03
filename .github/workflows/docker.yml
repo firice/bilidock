@@ -19,7 +19,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      metadata: write
 
     steps:
       - name: Checkout
