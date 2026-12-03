@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import hashlib
+import time
+import urllib.parse
+from typing import Any
+
+from .client import BiliClient, dm_img_params, parse_int
+from .errors import RiskControlError, UpstreamError
+from .parsers import img, video_item_from_archive
+
+CARD_URL = "https://api.bilibili.com/x/web-interface/card"
+LIVE_STATUS_URL = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
+SPACE_SEARCH_URL = "https://api.bilibili.com/x/space/wbi/arc/search"
+REC_ARCHIVES_URL = "https://api.bilibili.com/x/series/recArchivesByKeywords"
+APP_CURSOR_URL = "https://app.bilibili.com/x/v2/space/archive/cursor"
+SEASONS_SERIES_URL = "https://api.bilibili.com/x/polymer/web-space/seasons_series_list"
+
+APP_KEY = "1d8b6e7d45233436"
+APP_SEC = "560c52ccd288fed045859ed18bffd973"
+
+
+def _quote(value: Any) -> str:
+    return urllib.parse.quote(str(value), safe="")
+
+
+def app_sign(params: dict[str, Any]) -> str:
+    signed = dict(params)
+    signed["appkey"] = APP_KEY
+    query = "&".join(f"{_quote(k)}={_quote(signed[k])}" for k in sorted(signed))
+    return hashlib.md5((query + APP_SEC).encode("utf-8")).hexdigest()
+
+
+def parse_app_item(item: dict[str, Any], owner: dict[str, Any] | None = None) -> dict[str, Any]:
+    goto = item.get("goto") or ""
+    aid = parse_int(item.get("param")) if goto == "av" else parse_int(item.get("aid") or item.get("param"))
+    return video_item_from_archive(
+        {
+            "aid": aid,
+            "bvid": item.get("bvid"),
+            "title": item.get("title"),
+            "pic": item.get("cover") or item.get("pic"),
+            "duration": item.get("duration"),
+            "ctime": item.get("ctime") or item.get("pubdate"),
+            "stat": {
+                "view": item.get("play"),
+                "danmaku": item.get("danmaku"),
+                "like": item.get("like"),
+            },
+        },
+        owner=owner,
+    )
+
+
+async def get_profile(client: BiliClient, mid: int) -> dict[str, Any]:
+    card_payload = await client.get_json(
+        CARD_URL, params={"mid": mid, "photo": "true"}, referer="https://space.bilibili.com/", what="用户信息"
+    )
+    data = card_payload.get("data") or {}
+    card = data.get("card") or {}
+    space = data.get("space") or {}
+    if not card:
+        from .errors import NotFoundError
+
+        raise NotFoundError("用户不存在")
+    live = None
+    try:
+        live_payload = await client.get_json(
+            LIVE_STATUS_URL, params={"uids[]": mid}, referer="https://live.bilibili.com/", what="直播间状态"
+        )
+        live_data = (live_payload.get("data") or {}).get(str(mid)) or {}
+        if live_data:
+            live = {
+                "roomId": parse_int(live_data.get("room_id")),
+                "liveStatus": parse_int(live_data.get("live_status")),
+                "title": live_data.get("title") or "",
+                "cover": img(live_data.get("cover_from_user") or live_data.get("cover")),
+                "online": parse_int(live_data.get("online")),
+                "area": live_data.get("area_name") or "",
+            }
+    except Exception:
+        live = None
+    official = card.get("official_verify") or {}
+    vip = card.get("vip") or {}
+    return {
+        "mid": parse_int(card.get("mid")),
+        "name": card.get("name") or "",
+        "avatar": img(card.get("face")),
+        "banner": img(space.get("l_img") or space.get("s_img")),
+        "sign": card.get("sign") or "",
+        "fans": parse_int(card.get("fans") or data.get("follower")),
+        "following": parse_int(data.get("following") or card.get("attention")),
+        "likes": parse_int(data.get("like_num") or card.get("likes")),
+        "archiveCount": parse_int(data.get("archive_count") or card.get("archive_count")),
+        "level": parse_int((card.get("level_info") or {}).get("current_level")),
+        "vip": bool(vip.get("vipStatus")),
+        "official": official.get("desc") or "",
+        "officialType": parse_int(official.get("type")),
+        "live": live,
+        "isSelf": client.logged_in and str(client.user_cookies.get("DedeUserID", "")) == str(mid),
+    }
+
+
+async def _videos_app(client: BiliClient, mid: int, order: str, last_aid: int = 0) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "vmid": mid,
+        "order": order,
+        "mobi_app": "android",
+        "ts": int(time.time()),
+    }
+    if last_aid:
+        params["aid"] = last_aid
+    params["appkey"] = APP_KEY
+    params["sign"] = app_sign(params)
+    payload = await client.get_json(
+        APP_CURSOR_URL,
+        params=params,
+        referer="https://space.bilibili.com/",
+        what="用户投稿",
+    )
+    data = payload.get("data") or {}
+    raw_items = data.get("item") or []
+    owner = {"mid": mid, "name": "", "face": ""}
+    items = [parse_app_item(item, owner) for item in raw_items]
+    return {
+        "items": [i for i in items if i["bvid"]],
+        "lastAid": parse_int(raw_items[-1].get("param"))
+        if raw_items and raw_items[-1].get("goto") == "av"
+        else (items[-1]["aid"] if items else 0),
+        "hasMore": len(raw_items) >= 20,
+    }
+
+
+async def _videos_search(
+    client: BiliClient, mid: int, order: str, page: int, profile: dict[str, Any]
+) -> dict[str, Any]:
+    payload = await client.get_json(
+        REC_ARCHIVES_URL,
+        params={"mid": mid, "keywords": "", "order": order, "pn": page, "ps": 20},
+        wbi=True,
+        referer="https://space.bilibili.com/",
+        what="用户投稿",
+    )
+    data = payload.get("data") or {}
+    archives = data.get("archives") or []
+    owner = {"mid": mid, "name": profile.get("name", ""), "face": profile.get("avatar", "")}
+    items = [video_item_from_archive(a, owner=owner) for a in archives]
+    return {"items": [i for i in items if i["bvid"]], "hasMore": len(archives) >= 20}
+
+
+async def get_videos(
+    client: BiliClient,
+    mid: int,
+    *,
+    page: int = 1,
+    order: str = "pubdate",
+    last_aid: int = 0,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    order = "click" if order == "click" else "pubdate"
+    if page > 1 and not last_aid:
+        last_aid = 0
+    errors: list[str] = []
+    if page == 1 or last_aid:
+        try:
+            result = await _videos_app(client, mid, order, last_aid if page > 1 else 0)
+            if result["items"] or page == 1:
+                return {**result, "page": page, "order": order}
+        except (RiskControlError, UpstreamError) as exc:
+            errors.append(str(exc))
+    try:
+        result = await _videos_search(client, mid, order, page, profile or {})
+        return {**result, "page": page, "order": order, "lastAid": 0}
+    except (RiskControlError, UpstreamError) as exc:
+        errors.append(str(exc))
+
+    try:
+        payload = await client.get_json(
+            SPACE_SEARCH_URL,
+            params={
+                "mid": mid,
+                "order": order,
+                "ps": 25,
+                "pn": page,
+                "order_avoided": "true",
+                "platform": "web",
+                "web_location": "333.1387",
+                **dm_img_params(),
+            },
+            wbi=True,
+            referer="https://space.bilibili.com/",
+            what="用户投稿",
+        )
+        vlist = ((payload.get("data") or {}).get("list") or {}).get("vlist") or []
+        owner = {"mid": mid, "name": (profile or {}).get("name", ""), "face": (profile or {}).get("avatar", "")}
+        items = [video_item_from_archive(v, owner=owner) for v in vlist]
+        return {"items": items, "page": page, "order": order, "hasMore": len(vlist) >= 25, "lastAid": 0}
+    except (RiskControlError, UpstreamError) as exc:
+        errors.append(str(exc))
+    raise RiskControlError("B 站暂时限制了该 UP 主投稿列表的访问，请登录后重试")
+
+
+async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
+    payload = await client.get_json(
+        SEASONS_SERIES_URL,
+        params={"mid": mid, "page_num": 1, "page_size": 20, "web_location": 333.1387},
+        referer="https://space.bilibili.com/",
+        what="合集与系列",
+    )
+    data = payload.get("data") or {}
+    lists = data.get("items_lists") or {}
+    out: list[dict[str, Any]] = []
+    for season in lists.get("seasons_list") or []:
+        meta = season.get("meta") or {}
+        out.append(
+            {
+                "type": "season",
+                "id": parse_int(meta.get("season_id")),
+                "mid": mid,
+                "title": meta.get("name") or "",
+                "cover": img(meta.get("cover")),
+                "count": parse_int(meta.get("total")),
+                "desc": meta.get("description") or "",
+                "items": [video_item_from_archive(a) for a in season.get("archives") or []],
+            }
+        )
+    for series in lists.get("series_list") or []:
+        meta = series.get("meta") or {}
+        out.append(
+            {
+                "type": "series",
+                "id": parse_int(meta.get("series_id")),
+                "mid": mid,
+                "title": meta.get("name") or "",
+                "cover": img(meta.get("cover")),
+                "count": parse_int(meta.get("total")),
+                "desc": meta.get("description") or "",
+                "items": [video_item_from_archive(a) for a in series.get("archives") or []],
+            }
+        )
+    return {"items": out}

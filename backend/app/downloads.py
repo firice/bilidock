@@ -1,0 +1,675 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .asr import formats as asr_formats
+from .bili import video as video_service
+from .bili.client import BiliClient
+from .cast import CastService
+from .config import Settings
+from .jobs import JobContext, JobManager
+from .store import Store
+
+_SAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+MAX_FILENAME_BYTES = 255
+MAX_TITLE_BYTES = 200
+
+
+_FORMATTERS = {
+    "srt": asr_formats.to_srt,
+    "vtt": asr_formats.to_vtt,
+    "ass": asr_formats.to_ass,
+    "txt": asr_formats.to_txt,
+}
+
+
+def truncate_utf8(text: str, limit: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[:limit].decode("utf-8", "ignore")
+
+
+def limit_filename(filename: str, limit: int = MAX_FILENAME_BYTES) -> str:
+    if len(filename.encode("utf-8")) <= limit:
+        return filename
+    stem, dot, ext = filename.rpartition(".")
+    if not dot or not ext:
+        return truncate_utf8(filename, limit)
+    suffix = f".{ext}"
+    budget = max(1, limit - len(suffix.encode("utf-8")))
+    return truncate_utf8(stem, budget) + suffix
+
+
+def safe_filename(name: str, fallback: str = "bilibili") -> str:
+    name = _SAFE.sub("_", (name or "").strip())
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    text = truncate_utf8(name or fallback, MAX_TITLE_BYTES).strip(" .")
+    return (text or fallback)[:120]
+
+
+def safe_bvid(bvid: str) -> str:
+    return safe_filename(bvid, "video")
+
+
+class Downloads:
+    def __init__(
+        self,
+        settings: Settings,
+        client: BiliClient,
+        store: Store,
+        jobs: JobManager,
+        cast_provider: Callable[[], CastService] | None = None,
+    ):
+        self.settings = settings
+        self.client = client
+        self.store = store
+        self.jobs = jobs
+        self.cast_provider = cast_provider
+        Path(settings.download_dir).mkdir(parents=True, exist_ok=True)
+
+    def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.jobs.submit("download", payload, self._run)
+
+    def _target_path(self, filename: str) -> Path:
+        root = Path(self.settings.download_dir).resolve()
+        out = Path(self.settings.download_dir) / limit_filename(filename)
+        if out.resolve().parent != root:
+            raise RuntimeError("文件名非法，已阻止写出下载目录")
+        return out
+
+    def _ffmpeg_headers(self) -> str:
+        ua = self.settings.user_agent.replace("\r", " ").replace("\n", " ")
+        return f"Referer: https://www.bilibili.com/\r\nUser-Agent: {ua}\r\n"
+
+    def _pick_streams(
+        self, play: dict[str, Any], qn: int, audio_qn: int | None
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        if not play.get("dash"):
+            durl = (play.get("durl") or [{}])[0]
+            return {"rawUrl": durl.get("rawUrl"), "url": durl.get("url"), "id": qn}, None
+        videos = play.get("qualities") or []
+        if not videos:
+            raise RuntimeError("没有可用的视频流")
+        chosen = next((v for v in videos if int(v["id"]) == int(qn)), None)
+        if chosen is None:
+            chosen = next((v for v in videos if int(v["id"]) <= int(qn)), videos[-1])
+        audios = play.get("audios") or []
+        audio = None
+        if audios:
+            audio = next((a for a in audios if audio_qn and int(a["id"]) == int(audio_qn)), None) or audios[0]
+        return chosen, audio
+
+    async def _fetch_cid(self, bvid: str, page: int) -> int:
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            pages = await video_service.get_pages(client, bvid)
+        if not pages:
+            return 0
+        chosen = next((p for p in pages if int(p.get("page") or 0) == int(page)), pages[0])
+        return int(chosen.get("cid") or 0)
+
+    async def _fetch_playurl(self, bvid: str, cid: int, qn: int, bangumi: bool) -> dict[str, Any]:
+
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            return await video_service.get_playurl(client, self.settings, bvid, cid, qn=qn, bangumi=bangumi)
+
+    async def _fetch_detail(self, bvid: str) -> dict[str, Any]:
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            return await video_service.get_detail(client, self.settings, bvid)
+
+    async def _fetch_subtitles(self, bvid: str, cid: int, aid: int) -> list[dict[str, Any]]:
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            return await video_service.get_subtitles(client, self.settings, self.store, bvid, cid, aid)
+
+    async def _fetch_danmaku(self, cid: int) -> list[dict[str, Any]]:
+        from .bili import danmaku as danmaku_service
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            return await danmaku_service.get_danmaku(client, cid)
+
+    def _run_mixed(
+        self,
+        ctx: JobContext,
+        payload: dict[str, Any],
+        bvid: str,
+        cid: int,
+        qn: int,
+        title: str,
+        page: int,
+        bangumi: bool,
+    ) -> dict[str, Any]:
+
+        ctx.update(stage="获取直链", progress=0.05)
+        stream = asyncio.run(self._fetch_progressive(bvid, cid, qn, bangumi))
+        if not stream or not stream.get("rawUrl"):
+            raise RuntimeError("该视频没有免转码的直链（B 站只对部分清晰度提供）")
+        suffix = "mp4"
+        base = f"{safe_filename(title)}-{safe_bvid(bvid)}-direct"
+        if page and page > 1:
+            base += f"-P{page}"
+        filename = f"{base}-{stream.get('quality') or qn}.{suffix}"
+        out = self._target_path(filename)
+        if out.exists() and out.stat().st_size > 1024:
+            return {
+                "path": str(out),
+                "filename": filename,
+                "size": out.stat().st_size,
+                "title": title,
+                "bvid": bvid,
+                "page": page,
+                "quality": stream.get("quality"),
+                "transcoded": False,
+                "cached": True,
+            }
+        tmp = Path(self.settings.tmp_dir) / f"dl-{uuid.uuid4().hex[:8]}.mp4"
+        headers = {
+            "Referer": "https://www.bilibili.com/",
+            "User-Agent": self.settings.user_agent,
+        }
+        expected = int(stream.get("size") or 0)
+
+        async def grab() -> None:
+            async with (
+                httpx.AsyncClient(follow_redirects=True, timeout=60) as client,
+                client.stream("GET", stream["rawUrl"], headers=headers) as resp,
+            ):
+                resp.raise_for_status()
+                done = 0
+                with tmp.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(262144):
+                        fh.write(chunk)
+                        done += len(chunk)
+                        ctx.check()
+                        if expected:
+                            ctx.update(
+                                stage="下载中",
+                                progress=min(0.97, 0.06 + 0.9 * done / expected),
+                                message=f"{done // 1048576}MB / {expected // 1048576}MB",
+                            )
+
+        try:
+            asyncio.run(grab())
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"直链下载失败：{exc}") from exc
+        if ctx.cancelled.is_set():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("已取消")
+        if not tmp.exists() or tmp.stat().st_size < 1024:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("直链下载失败：文件为空")
+        shutil.move(str(tmp), str(out))
+        ctx.update(stage="完成", progress=0.99)
+        return {
+            "path": str(out),
+            "filename": filename,
+            "size": out.stat().st_size,
+            "title": title,
+            "bvid": bvid,
+            "page": page,
+            "quality": stream.get("quality"),
+            "transcoded": False,
+        }
+
+    async def _fetch_progressive(self, bvid: str, cid: int, qn: int, bangumi: bool) -> dict[str, Any] | None:
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            return await video_service.get_progressive(client, self.settings, bvid, cid, qn=qn)
+
+    def _run_hls(
+        self,
+        ctx: JobContext,
+        payload: dict[str, Any],
+        bvid: str,
+        cid: int,
+        qn: int,
+        title: str,
+        page: int,
+    ) -> dict[str, Any]:
+
+        provider = self.cast_provider
+        if provider is None:
+            raise RuntimeError("投屏 HLS 下载不可用：服务端还没有接入投屏服务")
+        try:
+            cast = provider()
+        except Exception as exc:
+            raise RuntimeError(f"投屏服务不可用：{exc}") from exc
+        if cast is None:
+            raise RuntimeError("投屏 HLS 下载不可用：服务端还没有接入投屏服务")
+
+        base = f"{safe_filename(title)}-{safe_bvid(bvid)}-hls"
+        if page and page > 1:
+            base += f"-P{page}"
+        cached = self._cached_hls(base, qn, title, bvid, page)
+        if cached:
+            ctx.update(stage="完成", progress=0.99)
+            return cached
+
+        ctx.update(stage="准备投屏通道", progress=0.04, message="正在通过投屏通道获取 1080P 音画一体流")
+        session = asyncio.run(self._hls_capture(ctx, cast, bvid, cid, qn, uuid.uuid4().hex[:8]))
+        workdir = Path(session["dir"])
+        quality = int(session.get("qn") or qn)
+        label = str(session.get("label") or "")
+        duration = int(session.get("duration") or 0)
+        filename = f"{base}-{quality}.mp4"
+        out = self._target_path(filename)
+        try:
+            if out.exists() and out.stat().st_size > 1024:
+                return {
+                    "path": str(out),
+                    "filename": filename,
+                    "size": out.stat().st_size,
+                    "title": title,
+                    "bvid": bvid,
+                    "page": page,
+                    "quality": quality,
+                    "qualityLabel": label,
+                    "transcoded": False,
+                    "cached": True,
+                    "url": None,
+                }
+            playlist = workdir / "index.m3u8"
+            if not playlist.exists():
+                raise RuntimeError("投屏封装没有生成 m3u8")
+            local = self._local_playlist(playlist)
+            size = self._remux(ctx, local, out, duration)
+        finally:
+            self._drop_session(session)
+        ctx.update(stage="完成", progress=0.99)
+        return {
+            "path": str(out),
+            "filename": filename,
+            "size": size,
+            "title": title,
+            "bvid": bvid,
+            "page": page,
+            "quality": quality,
+            "qualityLabel": label,
+            "transcoded": False,
+            "cached": False,
+            "url": None,
+        }
+
+    async def _hls_capture(
+        self, ctx: JobContext, cast: CastService, bvid: str, cid: int, qn: int, tag: str
+    ) -> dict[str, Any]:
+        from .bili.session import bili_session
+
+        async with bili_session(self.settings, self.store) as client:
+            try:
+                service = cast.isolated(client, tag)
+            except AttributeError as exc:
+                raise RuntimeError("投屏服务不兼容：缺少 isolated() 方法") from exc
+            session = await service.ensure(bvid, cid, qn)
+            try:
+                await self._hls_wait(ctx, session)
+            except Exception:
+                self._drop_session(session)
+                raise
+            return session
+
+    def _cached_hls(self, base: str, qn: int, title: str, bvid: str, page: int) -> dict[str, Any] | None:
+        out = self._target_path(f"{base}-{qn}.mp4")
+        try:
+            size = out.stat().st_size
+        except OSError:
+            return None
+        if size <= 1024:
+            return None
+        return {
+            "path": str(out),
+            "filename": out.name,
+            "size": size,
+            "title": title,
+            "bvid": bvid,
+            "page": page,
+            "quality": qn,
+            "qualityLabel": "",
+            "transcoded": False,
+            "cached": True,
+            "url": None,
+        }
+
+    def _drop_session(self, session: dict[str, Any]) -> None:
+        raw = str(session.get("dir") or "")
+        if not raw:
+            return
+        workdir = Path(raw)
+        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            workdir.parent.rmdir()
+        except OSError:
+            pass
+
+    async def _hls_wait(self, ctx: JobContext, session: dict[str, Any]) -> None:
+        proc = session.get("proc")
+        duration = int(session.get("duration") or 0)
+        started = time.time()
+        deadline = started + max(300.0, duration * 3 + 120)
+        while True:
+            code = proc.poll() if proc is not None else 0
+            if code is not None:
+                break
+            if ctx.cancelled.is_set():
+                self._kill_proc(proc)
+                raise RuntimeError("已取消")
+            if time.time() > deadline:
+                self._kill_proc(proc)
+                raise RuntimeError("投屏封装超时，请重试")
+            elapsed = time.time() - started
+            pct = min(0.62, 0.06 + 0.56 * elapsed / duration) if duration > 0 else 0.06
+            ctx.update(stage="封装 HLS", progress=pct, message=f"正在直封音画一体流 {int(pct * 100)}%")
+            await asyncio.sleep(1.0)
+        if code != 0:
+            raise RuntimeError("投屏封装失败：" + self._proc_tail(proc))
+
+    def _kill_proc(self, proc: Any) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+    def _proc_tail(self, proc: Any) -> str:
+        stderr = getattr(proc, "stderr", None)
+        if stderr is None:
+            return ""
+        try:
+            data = stderr.read() or b""
+        except (OSError, ValueError):
+            return ""
+        if isinstance(data, bytes):
+            return data.decode("utf-8", "replace")[-400:]
+        return str(data)[-400:]
+
+    def _local_playlist(self, playlist: Path) -> Path:
+        target = playlist.parent / "download.m3u8"
+        lines: list[str] = []
+        for line in playlist.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                lines.append(re.sub(r'URI="([^"]+)"', lambda m: f'URI="{Path(m.group(1)).name}"', line))
+                continue
+            lines.append(Path(stripped).name)
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return target
+
+    def _remux(self, ctx: JobContext, playlist: Path, out: Path, duration: int) -> int:
+        tmp = Path(self.settings.tmp_dir) / f"dl-{uuid.uuid4().hex[:8]}.mp4"
+        cmd = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-i",
+            str(playlist),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            str(tmp),
+        ]
+        ctx.update(stage="转存 MP4", progress=0.65, message="正在把音画一体 m3u8 转存为 mp4")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        tail: list[str] = []
+        last_update = 0.0
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if line:
+                    tail.append(line)
+                    if len(tail) > 40:
+                        tail.pop(0)
+                if line.startswith("out_time_ms=") or line.startswith("out_time_us="):
+                    try:
+                        micros = int(line.split("=", 1)[1])
+                    except ValueError:
+                        continue
+                    pct = min(0.97, 0.65 + 0.32 * micros / 1_000_000 / duration) if duration > 0 else 0.8
+                    if time.time() - last_update > 1.0:
+                        last_update = time.time()
+                        ctx.update(
+                            stage="转存 MP4",
+                            progress=pct,
+                            message=f"已转存 {micros // 1_000_000}s / {duration}s",
+                        )
+                if ctx.cancelled.is_set():
+                    proc.kill()
+                    break
+        finally:
+            proc.wait()
+        if ctx.cancelled.is_set():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("已取消")
+        if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1024:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("m3u8 转存失败：" + " | ".join(tail[-6:]))
+        shutil.move(str(tmp), str(out))
+        return out.stat().st_size
+
+    def _run(self, ctx: JobContext, payload: dict[str, Any]) -> dict[str, Any]:
+        mode = payload.get("type") or "video"
+        if mode in ("subtitle", "danmaku"):
+            return self._run_text(ctx, payload, mode)
+        bvid = payload.get("bvid") or ""
+        cid = int(payload.get("cid") or 0)
+        if cid <= 0 and bvid:
+            cid = asyncio.run(self._fetch_cid(bvid, int(payload.get("page") or 1)))
+        if cid <= 0:
+            raise RuntimeError("缺少 cid，无法定位视频分P")
+        qn = int(payload.get("qn") or self.settings.default_quality)
+        title = payload.get("title") or bvid
+        page = int(payload.get("page") or 1)
+        bangumi = bool(payload.get("bangumi"))
+        if mode == "mixed":
+            return self._run_mixed(ctx, payload, bvid, cid, qn, title, page, bangumi)
+        if mode == "hls":
+            return self._run_hls(ctx, payload, bvid, cid, qn, title, page)
+
+        ctx.update(stage="获取播放地址", progress=0.03)
+        play = asyncio.run(self._fetch_playurl(bvid, cid, qn, bangumi))
+        chosen, audio = self._pick_streams(play, qn, payload.get("audioQn"))
+        if mode == "audio" and audio:
+            chosen = audio
+
+        merge_audio = bool(audio) and mode in ("video", "merged")
+        if not chosen.get("rawUrl"):
+            raise RuntimeError("播放地址为空")
+        ctx.check()
+
+        suffix = "m4a" if mode == "audio" else "mp4"
+        kind_tag = {"audio": "audio", "vonly": "video-only", "merged": "merged"}.get(mode, "video")
+        base = (
+            f"{safe_filename(title)}-{safe_bvid(bvid)}-{kind_tag}"
+            if mode in ("vonly", "merged")
+            else f"{safe_filename(title)}-{safe_bvid(bvid)}"
+        )
+        if page and page > 1:
+            base += f"-P{page}"
+        filename = f"{base}-{chosen['id']}.{suffix}"
+        out = self._target_path(filename)
+        if out.exists() and out.stat().st_size > 1024:
+            return {
+                "path": str(out),
+                "filename": filename,
+                "size": out.stat().st_size,
+                "title": title,
+                "bvid": bvid,
+                "cached": True,
+                "url": None,
+            }
+
+        tmp = Path(self.settings.tmp_dir) / f"dl-{uuid.uuid4().hex[:8]}.{suffix}"
+        headers = self._ffmpeg_headers()
+        cmd = [self.settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"]
+        cmd += ["-headers", headers, "-i", chosen["rawUrl"]]
+        if merge_audio:
+            cmd += ["-headers", headers, "-i", audio["rawUrl"]]
+            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart"]
+        elif mode == "audio":
+            cmd += ["-vn", "-c:a", "copy"]
+        else:
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]
+        cmd += ["-f", "mp4" if suffix == "mp4" else "ipod", str(tmp)]
+
+        duration = max(1, int(play.get("duration") or 0))
+        ctx.update(stage="下载中", progress=0.08, message="正在拉取 B 站 CDN 流")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        tail: list[str] = []
+        last_update = 0.0
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if line:
+                    tail.append(line)
+                    if len(tail) > 40:
+                        tail.pop(0)
+                if line.startswith("out_time_ms=") or line.startswith("out_time_us="):
+                    try:
+                        micros = int(line.split("=", 1)[1])
+                    except ValueError:
+                        continue
+                    pct = min(0.97, 0.08 + 0.89 * (micros / 1_000_000 / duration))
+                    if time.time() - last_update > 1.0:
+                        last_update = time.time()
+                        ctx.update(stage="下载中", progress=pct, message=f"已下载 {micros // 1_000_000}s / {duration}s")
+                if ctx.cancelled.is_set():
+                    proc.kill()
+                    break
+        finally:
+            proc.wait()
+        if ctx.cancelled.is_set():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("已取消")
+        if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1024:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("ffmpeg 合并失败：" + " | ".join(tail[-6:]))
+
+        shutil.move(str(tmp), str(out))
+        size = out.stat().st_size
+        ctx.update(stage="完成", progress=0.99)
+        return {
+            "path": str(out),
+            "filename": filename,
+            "size": size,
+            "title": title,
+            "bvid": bvid,
+            "page": page,
+            "quality": chosen["id"],
+            "cached": False,
+            "url": None,
+        }
+
+    def _run_text(self, ctx: JobContext, payload: dict[str, Any], mode: str) -> dict[str, Any]:
+
+        bvid = payload.get("bvid") or ""
+        cid = int(payload.get("cid") or 0)
+        page = int(payload.get("page") or 1)
+        title = payload.get("title") or bvid
+        fmt = (payload.get("format") or ("srt" if mode == "subtitle" else "ass")).lower()
+        if cid <= 0 and bvid:
+            cid = asyncio.run(self._fetch_cid(bvid, page))
+        if cid <= 0:
+            raise RuntimeError("缺少 cid，无法定位视频分P")
+        base = f"{safe_filename(title)}-{safe_bvid(bvid)}"
+        if page and page > 1:
+            base += f"-P{page}"
+
+        if mode == "subtitle":
+            ctx.update(stage="获取字幕列表", progress=0.15)
+            aid = int(payload.get("aid") or 0)
+            if aid <= 0:
+                detail = asyncio.run(self._fetch_detail(bvid))
+                aid = int(detail.get("aid") or 0)
+            items = asyncio.run(self._fetch_subtitles(bvid, cid, aid))
+            if not items:
+                raise RuntimeError("该视频没有可下载的字幕（AI 字幕需要登录 B 站账号获取）；可以改用 AI 转写生成字幕")
+            wanted = payload.get("lang") or ""
+            picked = next((item for item in items if item.get("lan") == wanted), None)
+            if picked is None:
+                picked = next(
+                    (item for item in items if str(item.get("lan", "")).startswith(("zh", "ai-zh"))),
+                    items[0],
+                )
+            lang = str(picked.get("lan") or "zh")
+            ctx.update(stage="读取字幕", progress=0.5)
+            cached = Path(self.settings.subtitle_dir) / video_service.subtitle_filename(bvid, lang)
+            if not cached.exists():
+                raise RuntimeError(f"字幕「{picked.get('label') or lang}」还没缓存，请先在播放页打开一次字幕")
+            segments = asr_formats.parse_srt(cached.read_text(encoding="utf-8"))
+            body = _FORMATTERS.get(fmt, asr_formats.to_srt)(segments)
+            filename = f"{base}-{lang}.{fmt if fmt in _FORMATTERS else 'srt'}"
+        else:
+            ctx.update(stage="拉取弹幕", progress=0.15)
+            items = asyncio.run(self._fetch_danmaku(cid))
+            if not items:
+                raise RuntimeError("该视频没有弹幕")
+            segments = [
+                asr_formats.Segment(
+                    start=float(item.get("t") or 0), end=float(item.get("t") or 0) + 4.0, text=item.get("text") or ""
+                )
+                for item in items
+                if item.get("text")
+            ]
+            body = _FORMATTERS.get(fmt, asr_formats.to_ass)(segments)
+            filename = f"{base}-danmaku.{fmt if fmt in _FORMATTERS else 'ass'}"
+
+        out = self._target_path(filename)
+        out.write_text(body, encoding="utf-8")
+        ctx.update(stage="完成", progress=0.99)
+        return {
+            "path": str(out),
+            "filename": filename,
+            "size": out.stat().st_size,
+            "title": title,
+            "bvid": bvid,
+            "page": page,
+            "kind": mode,
+            "format": fmt,
+            "cached": False,
+            "url": None,
+        }

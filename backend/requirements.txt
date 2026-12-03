@@ -1,0 +1,19 @@
+# 运行时依赖（容器镜像与本地运行共用）
+# 版本策略：全部给下限，主要依赖给上界，避免上游大版本把镜像构建打挂。
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+httpx>=0.27,<1.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+python-multipart>=0.0.9,<1.0
+# websockets 用于直播弹幕转发与讯飞 IAT 流式听写；代码里按签名自适应参数，
+# 上界放到 <18 以匹配实际验证过的 17.x（15/16 也能跑）。
+websockets>=12,<18
+brotli>=1.1,<2.0
+# 离线 Swagger UI 静态资源（内置 swagger-ui 4.15.5，/docs 不再请求 CDN）
+swagger-ui-bundle==1.1.0
+# 本地 ASR：sherpa-onnx（SenseVoice / Paraformer / Zipformer），CPU 即可跑。
+# 提供 manylinux amd64/arm64 wheel，镜像里无需编译。
+# whisper / faster-whisper / av 已移除：体积大、吃资源，本地识别改用 sherpa-onnx 模型。
+sherpa-onnx>=1.10,<2.0
+numpy>=1.26,<3.0

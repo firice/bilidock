@@ -1,0 +1,12 @@
+services:
+  bilidock:
+    environment:
+      BILIDOCK_ASR_DEVICE: cuda
+      BILIDOCK_ASR_COMPUTE_TYPE: float16
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

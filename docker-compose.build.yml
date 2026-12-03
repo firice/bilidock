@@ -1,0 +1,6 @@
+services:
+  bilidock:
+    image: bilidock:local
+    build:
+      context: .
+      dockerfile: Dockerfile

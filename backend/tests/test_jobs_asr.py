@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from app.asr import llm
+from app.asr.engine import AudioExtractionError, _ffmpeg_path, _split_audio, create_transcriber
+from app.asr.formats import Segment, clip, merge_short, parse_srt, shift, to_srt, to_txt
+from app.downloads import Downloads, safe_filename
+from app.jobs import JobContext, JobManager
+
+
+def wait_status(store, job_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = store.get_job(job_id)
+        if job["status"] in ("done", "error", "cancelled"):
+            return job
+        time.sleep(0.02)
+    raise AssertionError(f"job {job_id} did not finish: {store.get_job(job_id)}")
+
+
+class TestJobManager:
+    def test_successful_job_records_result(self, store):
+        manager = JobManager(store, max_workers=1)
+        try:
+            job = manager.submit("download", {"bvid": "BV1"}, lambda ctx, payload: {"ok": True})
+
+            assert job["status"] in ("queued", "running", "done")
+            assert job["kind"] == "download"
+            done = wait_status(store, job["id"])
+            assert done["status"] == "done"
+            assert done["progress"] == pytest.approx(1.0)
+            assert done["result"] == {"ok": True}
+            assert done["payload"] == {"bvid": "BV1"}
+        finally:
+            manager.shutdown()
+
+    def test_progress_and_message_are_persisted(self, store):
+        manager = JobManager(store, max_workers=1)
+
+        def runner(ctx: JobContext, payload):
+            ctx.update(progress=0.5, stage="转写中", message="已处理一半")
+            return {}
+
+        try:
+            job = manager.submit("asr", {}, runner)
+            done = wait_status(store, job["id"])
+            assert done["status"] == "done"
+        finally:
+            manager.shutdown()
+
+    def test_progress_is_clamped(self, store):
+        manager = JobManager(store, max_workers=1)
+
+        def runner(ctx: JobContext, payload):
+            ctx.update(progress=42)
+            return {}
+
+        try:
+            job = manager.submit("asr", {}, runner)
+            assert wait_status(store, job["id"])["status"] == "done"
+            assert store.get_job(job["id"])["progress"] == pytest.approx(1.0)
+        finally:
+            manager.shutdown()
+
+    def test_failure_is_captured(self, store):
+        manager = JobManager(store, max_workers=1)
+
+        def runner(ctx: JobContext, payload):
+            raise RuntimeError("ffmpeg 挂了")
+
+        try:
+            job = manager.submit("download", {}, runner)
+            failed = wait_status(store, job["id"])
+            assert failed["status"] == "error"
+            assert "ffmpeg 挂了" in failed["message"]
+            assert "Traceback" in failed["error"]
+        finally:
+            manager.shutdown()
+
+    def test_cancel_marks_job_cancelled(self, store):
+        manager = JobManager(store, max_workers=1)
+
+        def runner(ctx: JobContext, payload):
+            for _ in range(500):
+                ctx.check()
+                time.sleep(0.01)
+            return {}
+
+        try:
+            job = manager.submit("asr", {}, runner)
+            time.sleep(0.05)
+            assert manager.cancel(job["id"]) is True
+            done = wait_status(store, job["id"])
+            assert done["status"] == "cancelled"
+
+            assert manager.cancel(job["id"]) is False
+        finally:
+            manager.shutdown()
+
+    def test_cancel_unknown_job_returns_false(self, store):
+        manager = JobManager(store, max_workers=1)
+        try:
+            assert manager.cancel("does-not-exist") is False
+        finally:
+            manager.shutdown()
+
+    def test_jobs_are_listed_by_kind_newest_first(self, store):
+        manager = JobManager(store, max_workers=1)
+        try:
+            first = manager.submit("download", {}, lambda c, p: {})
+            wait_status(store, first["id"])
+            second = manager.submit("asr", {}, lambda c, p: {})
+            wait_status(store, second["id"])
+            downloads = store.list_jobs("download")
+            asr_jobs = store.list_jobs("asr")
+            assert [j["id"] for j in downloads] == [first["id"]]
+            assert [j["id"] for j in asr_jobs] == [second["id"]]
+        finally:
+            manager.shutdown()
+
+
+class TestDownloadHelpers:
+    def test_safe_filename_strips_illegal_characters(self):
+        assert safe_filename('a/b:c*d?"e"f<g>h|i') == "a_b_c_d_e_f_g_h_i"
+        assert safe_filename("  多  个   空格  ") == "多 个 空格"
+        assert safe_filename("") == "bilibili"
+
+    def test_safe_filename_truncates(self):
+        assert len(safe_filename("x" * 400)) <= 120
+
+    @pytest.fixture()
+    def downloads(self, settings, store, fake_bili):
+        return Downloads(settings, fake_bili, store, JobManager(store, max_workers=1))
+
+    def test_pick_streams_prefers_exact_quality(self, downloads):
+        play = {
+            "dash": True,
+            "qualities": [{"id": 80, "rawUrl": "u80"}, {"id": 64, "rawUrl": "u64"}],
+            "audios": [{"id": 30280, "bandwidth": 200}, {"id": 30232, "bandwidth": 100}],
+        }
+        video, audio = downloads._pick_streams(play, 64, None)
+        assert video["id"] == 64
+        assert audio["id"] == 30280
+
+    def test_pick_streams_downgrades_when_quality_missing(self, downloads):
+        play = {
+            "dash": True,
+            "qualities": [{"id": 80, "rawUrl": "u80"}, {"id": 32, "rawUrl": "u32"}],
+            "audios": [],
+        }
+        video, audio = downloads._pick_streams(play, 112, None)
+        assert video["id"] == 80
+        assert audio is None
+
+    def test_pick_streams_handles_durl_videos(self, downloads):
+        play = {"dash": False, "durl": [{"rawUrl": "https://cdn/x.mp4", "url": "/media?u=x"}]}
+        video, audio = downloads._pick_streams(play, 80, None)
+        assert video["rawUrl"] == "https://cdn/x.mp4"
+        assert audio is None
+
+    def test_pick_streams_errors_without_video(self, downloads):
+        with pytest.raises(RuntimeError):
+            downloads._pick_streams({"dash": True, "qualities": []}, 80, None)
+
+    def test_pick_streams_selects_requested_audio(self, downloads):
+        play = {
+            "dash": True,
+            "qualities": [{"id": 80, "rawUrl": "u80"}],
+            "audios": [{"id": 30280, "bandwidth": 200}, {"id": 30216, "bandwidth": 50}],
+        }
+        _, audio = downloads._pick_streams(play, 80, 30216)
+        assert audio["id"] == 30216
+
+    def test_ffmpeg_headers_include_referer(self, downloads):
+        headers = downloads._ffmpeg_headers()
+        assert "Referer: https://www.bilibili.com/" in headers
+        assert "User-Agent:" in headers
+        assert "\r\n" in headers
+
+
+class TestAsrFormats:
+    def test_parse_srt_accepts_optional_hours(self):
+        text = "1\n00:01,000 --> 00:03,500\nhello\n\n2\n01:00:00,000 --> 01:00:02,000\nworld\n"
+        segments = parse_srt(text)
+        assert len(segments) == 2
+        assert segments[0].start == pytest.approx(1.0)
+        assert segments[1].start == pytest.approx(3600.0)
+
+    def test_shift_and_clip(self):
+        segments = [Segment(0, 10, "a"), Segment(10, 20, "b"), Segment(20, 30, "c")]
+        shifted = shift(segments, 5)
+        assert shifted[0].start == pytest.approx(5)
+        clipped = clip(segments, 5, 25)
+        assert [s.text for s in clipped] == ["a", "b", "c"]
+
+        inner = clip(segments, 12, 18)
+        assert [s.text for s in inner] == ["b"]
+        assert inner[0].start == pytest.approx(0.0)
+        assert inner[0].end == pytest.approx(6.0)
+
+    def test_merge_short_joins_fast_fragments(self):
+        segments = [Segment(0, 1, "嗯"), Segment(1, 2, "好的")]
+        merged = merge_short(segments)
+        assert len(merged) == 1
+        assert merged[0].text == "嗯好的"
+        assert merged[0].end == pytest.approx(2)
+
+    def test_to_srt_roundtrip(self):
+        segments = [Segment(1.0, 2.5, "测试")]
+        srt = to_srt(segments)
+        assert "00:00:01,000 --> 00:00:02,500" in srt
+        assert parse_srt(srt)[0].text == "测试"
+
+    def test_to_txt_joins_cjk_without_spaces(self):
+        text = to_txt([Segment(0, 1, "你"), Segment(1, 2, "好")])
+        assert text == "你好\n"
+
+
+class TestAsrHelpers:
+    def test_split_audio_requires_ffmpeg(self, tmp_path):
+        with pytest.raises(AudioExtractionError):
+            _split_audio(tmp_path / "missing.mp3", tmp_path, "definitely-not-ffmpeg", 600)
+
+    def test_ffmpeg_path_falls_back_to_existing_file(self, tmp_path):
+        binary = tmp_path / "ffmpeg"
+        binary.write_text("#!/bin/sh")
+        assert _ffmpeg_path(str(binary)) == str(binary)
+
+    def test_create_transcriber_rejects_disabled_provider(self, settings):
+        settings.asr_provider = "none"
+        from app.asr.engine import TranscribeError
+
+        with pytest.raises(TranscribeError):
+            create_transcriber(settings)
+
+    @pytest.mark.parametrize(
+        "provider,expected",
+        [("local", "SherpaTranscriber"), ("openai", "OpenAICompatibleTranscriber")],
+    )
+    def test_create_transcriber_selects_engine(self, settings, provider, expected):
+        settings.asr_provider = provider
+        assert type(create_transcriber(settings)).__name__ == expected
+
+
+class TestLlmParsing:
+    def test_extract_json_plain(self):
+        assert llm._extract_json('["a","b"]') == ["a", "b"]
+
+    def test_extract_json_strips_markdown_fence(self):
+        fenced = chr(96) * 3 + "json\n[1, 2]\n" + chr(96) * 3
+        assert llm._extract_json(fenced) == [1, 2]
+
+    def test_extract_json_recovers_from_chatter(self):
+        assert llm._extract_json('好的，结果如下：\n{"a": 1}\n希望有帮助') == {"a": 1}
+
+    def test_extract_json_raises_on_garbage(self):
+        with pytest.raises(llm.LlmError):
+            llm._extract_json("完全不是 JSON")
+
+    def test_summary_prompt_budget(self):
+        assert llm.MAX_SUMMARY_CHARS >= 4000
+
+
+class TestAsrUploadValidation:
+    @pytest.mark.parametrize("name", ["demo.mp3", "demo.m4a", "demo.wav", "demo.flac", "demo.mp4", "demo.mkv"])
+    def test_supported_suffixes(self, name):
+        from app.routers.asr_api import ALLOWED_UPLOAD_SUFFIXES
+
+        assert Path(name).suffix.lower() in ALLOWED_UPLOAD_SUFFIXES

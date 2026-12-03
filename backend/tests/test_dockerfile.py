@@ -1,0 +1,89 @@
+"""Dockerfile 与入口脚本的静态自检（离线）。
+
+主要防两类低级错误：
+
+1. 续行符后面接空行或没缩进 —— Docker 会直接报 parse error，镜像根本构建不出来；
+2. 入口脚本的语法错误。
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BACKSLASH = chr(92)
+
+
+def _dockerfile_lines() -> list[str]:
+    return (ROOT / "Dockerfile").read_text().split(chr(10))
+
+
+def test_no_empty_continuation_line():
+    lines = _dockerfile_lines()
+    for index, line in enumerate(lines):
+        if not line.rstrip().endswith(BACKSLASH):
+            continue
+        nxt = lines[index + 1] if index + 1 < len(lines) else ""
+        assert nxt.strip() != "", f"Dockerfile 第 {index + 1} 行续行符后面是空行"
+        assert nxt.startswith((" ", chr(9))), f"Dockerfile 第 {index + 1} 行续行符后面没有缩进"
+
+
+def test_dockerfile_instructions_are_known():
+    allowed = {
+        "FROM",
+        "RUN",
+        "CMD",
+        "LABEL",
+        "EXPOSE",
+        "ENV",
+        "ADD",
+        "COPY",
+        "ENTRYPOINT",
+        "VOLUME",
+        "USER",
+        "WORKDIR",
+        "ARG",
+        "ONBUILD",
+        "STOPSIGNAL",
+        "HEALTHCHECK",
+        "SHELL",
+    }
+    for index, line in enumerate(_dockerfile_lines()):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if line[0].isspace():
+            continue
+        keyword = stripped.split(" ", 1)[0].upper()
+        assert keyword in allowed, f"Dockerfile 第 {index + 1} 行指令未知: {keyword}"
+
+
+def test_dockerfile_has_no_buildkit_only_syntax_directive():
+    first = _dockerfile_lines()[0].strip()
+    assert not first.startswith("# syntax="), "不要用 # syntax= 指令，会额外拉取前端镜像"
+
+
+def test_dockerfile_runs_as_non_root_via_entrypoint():
+    text = (ROOT / "Dockerfile").read_text()
+    assert "bilidock-entrypoint" in text, "入口脚本没有接进 ENTRYPOINT"
+    assert re.search(r"^USER" + r"s+", text, re.M) is None, "不要写死 USER，降权交给入口脚本"
+
+
+def test_entrypoint_script_is_valid_shell():
+    script = ROOT / "docker" / "entrypoint.sh"
+    assert script.exists()
+    assert script.stat().st_mode & 0o111, "入口脚本必须可执行"
+    proc = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_compose_exposes_the_host_port():
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    ports = compose["services"]["bilidock"]["ports"]
+    assert ports, "compose 必须映射端口"
+    mapping = ports[0] if isinstance(ports, list) else ports
+    assert ":8080" in mapping, f"容器端口应为 8080: {mapping}"

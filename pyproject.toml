@@ -1,0 +1,52 @@
+[project]
+name = "bilidock"
+version = "1.0.0"
+description = "Self-hosted Bilibili web client with speech-to-text"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-or-later" }
+readme = "README.md"
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+asyncio_mode = "auto"
+filterwarnings = ["ignore::DeprecationWarning"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["data", "frontend", ".venv", ".venv312", ".artifacts"]
+src = ["backend", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle
+    "F",    # pyflakes
+    "W",    # pycodestyle warnings
+    "I",    # import sorting
+    "UP",   # pyupgrade
+    "B",    # bugbear
+    "C4",   # comprehensions
+    "SIM",  # simplify
+    "RUF",  # ruff-specific
+]
+ignore = [
+    "E501",   # 行宽由 formatter 控制
+    "B008",   # FastAPI 依赖注入使用 Query(...) 作为默认值
+    "B904",   # raise ... from 在部分场景冗余
+    "SIM105", # try/except/pass 更直观
+    "RUF012", # 类属性注解噪音
+    "RUF001", # 中文全角标点在字符串里是刻意的
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/*" = ["S101", "SIM117"]
+"backend/app/cli.py" = ["C901"]
+"scripts/*" = ["S101", "SIM117", "T201"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

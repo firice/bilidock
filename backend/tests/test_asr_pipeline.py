@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from app.asr import engine as asr_engine
+from app.asr.formats import Segment, Transcript
+from app.asr.manager import AsrManager
+from app.config import Settings
+from app.jobs import JobManager
+from app.store import Store
+
+
+class FakeTranscriber:
+    name = "fake-whisper"
+    model_name = "tiny"
+
+    def __init__(self, available: bool = True):
+        self.available = available
+
+    def is_available(self):
+        return (True, "") if self.available else (False, "测试：引擎不可用")
+
+    def transcribe(self, audio_path, options, progress=None):
+        if progress:
+            progress(0.5, "识别中")
+        return Transcript(
+            segments=[
+                Segment(0.0, 0.5, "嗯"),
+                Segment(0.6, 2.0, "这是测试字幕"),
+                Segment(3.0, 6.0, "ASR pipeline works."),
+            ],
+            language="zh",
+            language_probability=0.98,
+            duration=6.0,
+            provider=self.name,
+            model="tiny",
+        )
+
+
+def _wait(store: Store, job_id: str, timeout: float = 8.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = store.get_job(job_id)
+        if job and job["status"] in ("done", "error", "cancelled"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not finish: {store.get_job(job_id)}")
+
+
+def test_asr_pipeline_upload(monkeypatch, tmp_path):
+    settings = Settings(
+        data_dir=tmp_path,
+        asr_provider="local",
+        asr_model="tiny",
+        asr_workers=1,
+        ffmpeg_bin="ffmpeg",
+    )
+    settings.ensure_dirs()
+    store = Store(settings.database_path)
+    jobs = JobManager(store, max_workers=1)
+    manager = AsrManager(settings, None, store, jobs)
+
+    source = tmp_path / "input.mp3"
+    source.write_bytes(b"fake-audio" * 300)
+
+    monkeypatch.setattr(asr_engine, "create_transcriber", lambda _settings: FakeTranscriber())
+
+    def fake_extract(src, dest, **kwargs):
+        Path(dest).write_bytes(b"a" * 4096)
+        return Path(dest)
+
+    monkeypatch.setattr(asr_engine, "extract_audio", fake_extract)
+    monkeypatch.setattr(asr_engine, "probe_duration", lambda *a, **k: 6.0)
+
+    job = manager.start(
+        {
+            "source": "upload",
+            "audioPath": str(source),
+            "title": "单元测试",
+            "language": "zh",
+        }
+    )
+    done = _wait(store, job["id"])
+    assert done["status"] == "done", done
+    result = done["result"]
+    assert result["segmentCount"] >= 1
+    assert result["provider"] == "fake-whisper"
+    assert result["duration"] == 6.0
+    assert result["language"] == "zh"
+    srt_path = Path(result["files"]["srt"])
+    assert srt_path.exists()
+    body = srt_path.read_text(encoding="utf-8")
+    assert "-->" in body
+    assert "这是测试字幕" in body
+    assert result["subtitleUrls"]["vtt"].startswith("/api/asr/jobs/")
+    assert not source.exists()
+
+
+def test_asr_pipeline_unavailable(monkeypatch, tmp_path):
+    settings = Settings(data_dir=tmp_path, asr_provider="local")
+    settings.ensure_dirs()
+    store = Store(settings.database_path)
+    jobs = JobManager(store, max_workers=1)
+    manager = AsrManager(settings, None, store, jobs)
+    monkeypatch.setattr(asr_engine, "create_transcriber", lambda _settings: FakeTranscriber(available=False))
+    job = manager.start({"source": "upload", "audioPath": str(tmp_path / "x.mp3"), "title": "x"})
+    done = _wait(store, job["id"])
+    assert done["status"] == "error"
+    assert "引擎不可用" in (done.get("message") or "")

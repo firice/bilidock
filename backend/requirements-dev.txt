@@ -1,0 +1,6 @@
+-r requirements.txt
+# 测试（离线，不联网）
+pytest>=8.0,<10
+pytest-asyncio>=0.23,<2.0
+# ruff 同时用于 lint 与 format --check，锁小版本保证 CI 的格式化结果稳定
+ruff>=0.17,<0.18

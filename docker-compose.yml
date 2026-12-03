@@ -1,0 +1,40 @@
+services:
+  bilidock:
+    image: ${BILIDOCK_IMAGE:-ghcr.io/firice/bilidock:latest}
+    container_name: bilidock
+    restart: unless-stopped
+    ports:
+      - "${BILIDOCK_HOST_PORT:-3090}:8080"
+    environment:
+      BILIDOCK_DATA_DIR: /data
+      BILIDOCK_PORT: "8080"
+      BILIDOCK_ASR_PROVIDER: ${BILIDOCK_ASR_PROVIDER:-xfyun}
+      BILIDOCK_ASR_MODEL: ${BILIDOCK_ASR_MODEL:-sensevoice}
+      BILIDOCK_ASR_DEVICE: ${BILIDOCK_ASR_DEVICE:-auto}
+      BILIDOCK_GH_PROXY: ${BILIDOCK_GH_PROXY:-auto}
+      BILIDOCK_MODEL_THREADS: ${BILIDOCK_MODEL_THREADS:-4}
+      BILIDOCK_MODEL_LANES: ${BILIDOCK_MODEL_LANES:-3}
+      BILIDOCK_SESSDATA: ${BILIDOCK_SESSDATA:-}
+      BILIDOCK_BILI_JCT: ${BILIDOCK_BILI_JCT:-}
+      BILIDOCK_DEDE_USER_ID: ${BILIDOCK_DEDE_USER_ID:-}
+      BILIDOCK_XFYUN_APP_ID: ${BILIDOCK_XFYUN_APP_ID:-}
+      BILIDOCK_XFYUN_API_KEY: ${BILIDOCK_XFYUN_API_KEY:-}
+      BILIDOCK_XFYUN_API_SECRET: ${BILIDOCK_XFYUN_API_SECRET:-}
+      BILIDOCK_OPENAI_BASE_URL: ${BILIDOCK_OPENAI_BASE_URL:-}
+      BILIDOCK_OPENAI_API_KEY: ${BILIDOCK_OPENAI_API_KEY:-}
+      BILIDOCK_TRANSLATE_PROVIDER: ${BILIDOCK_TRANSLATE_PROVIDER:-bilibili}
+    volumes:
+      - ./data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

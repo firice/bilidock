@@ -1,0 +1,18 @@
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.webp binary
+*.zip binary
+*.mp3 binary
+*.mp4 binary
+
+*.sh text eol=lf
+Dockerfile text eol=lf
+Makefile text eol=lf
+
+docs/API.md linguist-documentation
+docs/AGENTS.md linguist-documentation
+docs/screenshots/* linguist-documentation
+
+frontend/pnpm-lock.yaml -diff linguist-generated=true

@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import httpx
+import pytest
+
+
+def _page(ids: list[str], *, total: int, has_more: bool) -> dict:
+    return {
+        "items": [{"bvid": bvid, "cid": 1000 + index, "title": f"第 {bvid} 集"} for index, bvid in enumerate(ids)],
+        "count": total,
+        "hasMore": has_more,
+    }
+
+
+@pytest.fixture()
+def queued(monkeypatch, app):
+
+    started: list[dict] = []
+
+    def fake_start(payload):
+        started.append(payload)
+        return {
+            "id": f"job{len(started)}",
+            "kind": "download",
+            "status": "queued",
+            "payload": payload,
+            "progress": 0.0,
+        }
+
+    monkeypatch.setattr(app.state.downloads, "start", fake_start)
+    return started
+
+
+@pytest.fixture()
+def playlist_calls(monkeypatch):
+    calls: list[int] = []
+    pages = {
+        1: _page(["BV1", "BV2", "BV3"], total=7, has_more=True),
+        2: _page(["BV4", "BV5", "BV6"], total=7, has_more=True),
+        3: _page(["BV7"], total=7, has_more=False),
+    }
+
+    async def fake_season(client, mid, season_id, page=1):
+        calls.append(page)
+        return pages.get(page, {"items": [], "count": 7, "hasMore": False})
+
+    from app.bili import playlist as playlist_service
+
+    monkeypatch.setattr(playlist_service, "get_season", fake_season)
+    return calls
+
+
+async def test_batch_download_pages_until_limit(api: httpx.AsyncClient, playlist_calls, queued):
+    res = await api.post(
+        "/api/download/batch",
+        json={"kind": "season", "id": 42, "mid": 9, "type": "audio", "limit": 5},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["count"] == 5
+    assert [item["bvid"] for item in queued] == ["BV1", "BV2", "BV3", "BV4", "BV5"]
+    assert data["total"] == 7
+    assert data["truncated"] is True
+    assert [job["payload"]["bvid"] for job in data["jobs"]] == ["BV1", "BV2", "BV3", "BV4", "BV5"]
+
+    assert playlist_calls == [1, 2]
+
+
+async def test_batch_download_pages_until_end(api: httpx.AsyncClient, playlist_calls, queued):
+    res = await api.post(
+        "/api/download/batch",
+        json={"kind": "season", "id": 42, "mid": 9, "type": "audio", "limit": 200},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["count"] == 7
+    assert data["total"] == 7
+    assert data["truncated"] is False
+    assert playlist_calls == [1, 2, 3]
+
+
+async def test_batch_download_unknown_kind_rejected(api: httpx.AsyncClient):
+    res = await api.post("/api/download/batch", json={"kind": "channel", "id": 1})
+    assert res.status_code == 400
+    assert "kind" in res.text
+
+
+async def test_batch_download_explicit_items_still_work(api: httpx.AsyncClient, queued):
+    res = await api.post(
+        "/api/download/batch",
+        json={"items": [{"bvid": "BV1", "cid": 1}, {"bvid": "BV2", "cid": 2}], "type": "audio"},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["count"] == 2
+    assert data["total"] == 2
+    assert data["truncated"] is False
+
+
+async def test_batch_download_empty_playlist_returns_400(api: httpx.AsyncClient, monkeypatch):
+    from app.bili import playlist as playlist_service
+
+    async def empty(client, mid, season_id, page=1):
+        return {"items": [], "count": 0, "hasMore": False}
+
+    monkeypatch.setattr(playlist_service, "get_season", empty)
+    res = await api.post("/api/download/batch", json={"kind": "season", "id": 1, "mid": 2})
+    assert res.status_code == 400

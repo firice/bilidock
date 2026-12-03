@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+from typing import Any
+
+from .client import BiliClient, parse_int
+from .errors import NotFoundError
+from .parsers import img, video_item_from_archive, video_item_from_media
+from .user import get_profile
+
+SEASON_URL = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
+SERIES_URL = "https://api.bilibili.com/x/series/archives"
+FAV_URL = "https://api.bilibili.com/x/v3/fav/resource/list"
+FAV_CREATED_URL = "https://api.bilibili.com/x/v3/fav/folder/created/list-all"
+FAV_COLLECTED_URL = "https://api.bilibili.com/x/v3/fav/folder/collected/list"
+
+
+def _owner(meta: dict[str, Any], fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    fallback = fallback or {}
+    upper = meta.get("upper") or {}
+    return {
+        "mid": parse_int(upper.get("mid") or meta.get("mid") or fallback.get("mid")),
+        "name": upper.get("name") or meta.get("name") or fallback.get("name") or "",
+        "avatar": img(upper.get("face") or fallback.get("avatar")),
+    }
+
+
+async def get_season(client: BiliClient, mid: int, season_id: int, page: int = 1) -> dict[str, Any]:
+    payload = await client.get_json(
+        SEASON_URL,
+        params={
+            "mid": mid,
+            "season_id": season_id,
+            "sort_reverse": "false",
+            "page_num": page,
+            "page_size": 30,
+            "web_location": 333.1387,
+        },
+        referer="https://space.bilibili.com/",
+        what="合集",
+    )
+    data = payload.get("data") or {}
+    meta = data.get("meta") or {}
+    if not meta and not data.get("archives"):
+        raise NotFoundError("合集不存在")
+    archives = data.get("archives") or []
+    owner = _owner(meta)
+    if not owner["name"] and owner["mid"]:
+        try:
+            profile = await get_profile(client, owner["mid"])
+            owner = {"mid": profile["mid"], "name": profile["name"], "avatar": profile["avatar"]}
+        except Exception:
+            pass
+    items = [video_item_from_archive(a, owner=owner) for a in archives]
+    total = parse_int(meta.get("total"))
+    return {
+        "type": "season",
+        "id": season_id,
+        "mid": parse_int(meta.get("mid") or mid),
+        "title": meta.get("name") or "合集",
+        "cover": img(meta.get("cover")),
+        "desc": meta.get("description") or "",
+        "owner": owner,
+        "count": total,
+        "page": page,
+        "hasMore": (page * 30 < total) if total else len(archives) >= 30,
+        "items": [i for i in items if i["bvid"]],
+    }
+
+
+async def get_series(client: BiliClient, mid: int, series_id: int, page: int = 1) -> dict[str, Any]:
+    payload = await client.get_json(
+        SERIES_URL,
+        params={"mid": mid, "series_id": series_id, "only_normal": "true", "sort": "desc", "pn": page, "ps": 30},
+        referer="https://space.bilibili.com/",
+        what="系列",
+    )
+    data = payload.get("data") or {}
+    archives = data.get("archives") or []
+    meta = data.get("meta") or {}
+    page_info = data.get("page") or {}
+    total = parse_int(page_info.get("count"))
+    owner = _owner(meta, {"mid": mid})
+    if owner["mid"] and not owner["name"]:
+        try:
+            profile = await get_profile(client, owner["mid"])
+            owner = {"mid": profile["mid"], "name": profile["name"], "avatar": profile["avatar"]}
+        except Exception:
+            pass
+    items = [video_item_from_archive(a, owner=owner) for a in archives]
+    return {
+        "type": "series",
+        "id": series_id,
+        "mid": mid,
+        "title": meta.get("name") or "系列",
+        "cover": img(meta.get("cover") or (archives[0].get("pic") if archives else "")),
+        "desc": meta.get("description") or "",
+        "owner": owner,
+        "count": total,
+        "page": page,
+        "hasMore": (page * 30 < total) if total else len(archives) >= 30,
+        "items": [i for i in items if i["bvid"]],
+    }
+
+
+async def get_fav(client: BiliClient, media_id: int, page: int = 1) -> dict[str, Any]:
+    payload = await client.get_json(
+        FAV_URL,
+        params={
+            "media_id": media_id,
+            "pn": page,
+            "ps": 20,
+            "platform": "web",
+            "keyword": "",
+            "order": "mtime",
+            "type": 0,
+            "tid": 0,
+        },
+        referer="https://www.bilibili.com/",
+        what="收藏夹",
+    )
+    data = payload.get("data") or {}
+    info = data.get("info") or {}
+    if not info and not data.get("medias"):
+        raise NotFoundError("收藏夹不存在或不可见")
+    medias = data.get("medias") or []
+    items = [video_item_from_media(m) for m in medias if m.get("bvid") and m.get("type") in (2, 21, None)]
+    upper = info.get("upper") or {}
+    total = parse_int(info.get("media_count"))
+    return {
+        "type": "fav",
+        "id": media_id,
+        "mid": parse_int(upper.get("mid")),
+        "title": info.get("title") or "收藏夹",
+        "cover": img(info.get("cover")),
+        "desc": info.get("intro") or "",
+        "owner": {
+            "mid": parse_int(upper.get("mid")),
+            "name": upper.get("name") or "",
+            "avatar": img(upper.get("face")),
+        },
+        "count": total,
+        "page": page,
+        "hasMore": (page * 20 < total) if total else len(medias) >= 20,
+        "items": [i for i in items if i["bvid"]],
+    }
+
+
+async def get_my_fav_folders(client: BiliClient) -> list[dict[str, Any]]:
+    mid = client.user_cookies.get("DedeUserID")
+    if not client.logged_in or not mid:
+        return []
+    created = await client.get_json(FAV_CREATED_URL, params={"up_mid": mid}, need_login=True, what="收藏夹列表")
+    collected = await client.get_json(
+        FAV_COLLECTED_URL,
+        params={"up_mid": mid, "pn": 1, "ps": 20, "platform": "web"},
+        need_login=True,
+        what="订阅收藏夹",
+    )
+    out: list[dict[str, Any]] = []
+    for folder in (created.get("data") or {}).get("list") or []:
+        out.append(
+            {
+                "id": parse_int(folder.get("id")),
+                "title": folder.get("title") or "",
+                "count": parse_int(folder.get("media_count")),
+                "cover": img(folder.get("cover")),
+                "mid": parse_int(mid),
+                "owned": True,
+                "favState": parse_int(folder.get("fav_state")),
+            }
+        )
+    for folder in (collected.get("data") or {}).get("list") or []:
+        out.append(
+            {
+                "id": parse_int(folder.get("id")),
+                "title": folder.get("title") or "",
+                "count": parse_int(folder.get("media_count")),
+                "cover": img(folder.get("cover")),
+                "mid": parse_int((folder.get("upper") or {}).get("mid")),
+                "owned": False,
+                "favState": parse_int(folder.get("fav_state")),
+            }
+        )
+    return out

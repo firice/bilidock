@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from app.media_token import image_proxied
+
+
+async def test_health_reports_capabilities(api: httpx.AsyncClient):
+    response = await api.get("/api/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["name"] == "BiliDock"
+    assert isinstance(body["ffmpeg"], bool)
+    assert body["asr"]["provider"] == "none"
+    assert body["asr"]["available"] is False
+    assert "reason" in body["asr"]
+
+
+async def test_settings_defaults(api: httpx.AsyncClient):
+    body = (await api.get("/api/settings")).json()
+    assert body["loggedIn"] is False
+    assert body["prefs"]["quality"] == 120
+    assert body["prefs"]["danmaku"] is True
+    assert "languages" in body["asr"]
+
+
+async def test_settings_partial_update_keeps_other_prefs(api: httpx.AsyncClient):
+    first = await api.put("/api/settings", json={"quality": 80, "theme": "light"})
+    assert first.status_code == 200
+    prefs = first.json()["prefs"]
+    assert prefs["quality"] == 80
+    assert prefs["theme"] == "light"
+    assert prefs["autoplay"] is True
+
+    second = await api.put("/api/settings", json={"danmaku": False})
+    prefs = second.json()["prefs"]
+    assert prefs["danmaku"] is False
+    assert prefs["quality"] == 80
+
+
+async def test_settings_rejects_out_of_range_quality(api: httpx.AsyncClient):
+    response = await api.put("/api/settings", json={"quality": 9999})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation"
+
+
+async def test_history_roundtrip(api: httpx.AsyncClient):
+    payload = {
+        "bvid": "BV1xx411c7mD",
+        "cid": 123,
+        "title": "测试视频",
+        "cover": "/img?u=abc",
+        "owner_name": "UP",
+        "owner_mid": 7,
+        "duration": 300,
+        "progress": 42.5,
+    }
+    assert (await api.post("/api/history", json=payload)).json()["ok"] is True
+
+    items = (await api.get("/api/history")).json()["items"]
+    assert len(items) == 1
+    assert items[0]["bvid"] == "BV1xx411c7mD"
+    assert items[0]["progress"] == pytest.approx(42.5)
+
+    payload["progress"] = 99
+    await api.post("/api/history", json=payload)
+    items = (await api.get("/api/history")).json()["items"]
+    assert len(items) == 1
+    assert items[0]["progress"] == pytest.approx(99)
+
+    assert (await api.delete("/api/history/BV1xx411c7mD")).json()["ok"] is True
+    assert (await api.get("/api/history")).json()["items"] == []
+
+
+async def test_favorites_roundtrip(api: httpx.AsyncClient):
+    body = {
+        "bvid": "BV1xx411c7mD",
+        "title": "收藏的视频",
+        "cover": "/img?u=abc",
+        "duration": 120,
+        "owner": {"mid": 7, "name": "UP"},
+    }
+    added = await api.post("/api/favorites", json=body)
+    assert added.json() == {"ok": True, "isFavorite": True}
+
+    items = (await api.get("/api/favorites")).json()["items"]
+    assert items[0]["bvid"] == "BV1xx411c7mD"
+    assert items[0]["owner_name"] == "UP"
+
+    removed = await api.delete("/api/favorites/BV1xx411c7mD")
+    assert removed.json() == {"ok": True, "isFavorite": False}
+    assert (await api.get("/api/favorites")).json()["items"] == []
+
+
+async def test_agent_manifest_lists_tools_and_workflows(api: httpx.AsyncClient):
+    body = (await api.get("/api/agent/manifest")).json()
+    names = {tool["function"]["name"] for tool in body["tools"]}
+    assert names == {
+        "bilibili_search",
+        "bilibili_video_info",
+        "bilibili_list_formats",
+        "bilibili_download",
+        "bilibili_transcribe",
+        "bilibili_transcript",
+    }
+    workflows = {item["name"] for item in body["workflows"]}
+    assert {"search_download", "video_to_transcript", "browse_collection"} <= workflows
+    assert body["openapi"] == "/openapi.json"
+
+    tools = (await api.get("/api/agent/tools")).json()["tools"]
+    assert len(tools) == len(body["tools"])
+
+
+async def test_unknown_api_path_returns_json_error(api: httpx.AsyncClient):
+    response = await api.get("/api/definitely-not-a-route")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, settings):
+    url = "https://cn-xxx.bilivideo.com/video.m4s"
+    from app.media_token import proxied
+
+    signed = proxied(url, settings.secret_key)
+    path, _, query = signed.partition("?")
+    tampered = path + "?" + query.replace("sig=", "sig=deadbeef")
+    response = await api.get(tampered)
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "bad_signature"
+
+
+async def test_media_proxy_rejects_foreign_host(api: httpx.AsyncClient, settings):
+    from app.media_token import proxied
+
+    signed = proxied("https://evil.example.com/secret.mp4", settings.secret_key)
+    response = await api.get(signed)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "bad_host"
+
+
+async def test_image_proxy_rejects_foreign_host(api: httpx.AsyncClient):
+    token = image_proxied("https://evil.example.com/a.png")
+    response = await api.get(token)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "bad_host"
+
+
+async def test_download_and_asr_job_lists_are_empty(api: httpx.AsyncClient):
+    assert (await api.get("/api/download/jobs")).json()["items"] == []
+    assert (await api.get("/api/asr/jobs")).json()["items"] == []
+
+
+async def test_login_rejects_empty_sessdata(api: httpx.AsyncClient):
+    response = await api.post("/api/auth/cookie", json={"sessdata": ""})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "missing_sessdata"
+
+
+async def test_login_and_logout_flow(api: httpx.AsyncClient, fake_bili):
+    cookies = {"sessdata": "abc", "bili_jct": "def", "dede_user_id": "42"}
+    body = (await api.post("/api/auth/cookie", json=cookies)).json()
+    assert body["user"]["loggedIn"] is True
+    assert body["user"]["name"] == "tester"
+    assert fake_bili.logged_in is True
+
+    settings = (await api.get("/api/settings")).json()
+    assert settings["loggedIn"] is True
+
+    assert (await api.post("/api/auth/logout")).json()["ok"] is True
+    assert fake_bili.logged_in is False
+
+
+async def test_subtitle_export_requires_valid_format(api: httpx.AsyncClient):
+    response = await api.get("/api/video/BV1xx411c7mD/subtitle/zh.exe", params={"cid": 1, "aid": 1})
+    assert response.status_code in (400, 404, 422)

@@ -1,0 +1,19 @@
+BiliDock
+Copyright (C) 2026 BiliDock contributors
+
+本程序是自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证
+（第 3 版或你选择的任何更新版本）条款重新分发和/或修改它。
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+完整许可证文本见 LICENSE（GNU GPL v3）。
+
+第三方内容说明：
+- 本项目只调用 B 站公开接口，不包含、不再分发任何 B 站内容；用户下载的内容
+  版权归原权利人，请自行确保使用范围合法。
+- 前端依赖（Vue、Vite、Artplayer、artplayer-plugin-danmuku 等）遵循各自许可证，
+  详见 `frontend/package.json` 与各依赖仓库。
+- 本项目沿用 PipePipe 的 GPL-3.0 授权，许可证与许可证声明保持一致。

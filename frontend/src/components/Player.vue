@@ -1,0 +1,1309 @@
+<script setup>
+
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import AppIcon from './AppIcon.vue'
+import CastDialog from './CastDialog.vue'
+import PlayerSettings from './PlayerSettings.vue'
+import { danmakuMarginBottom, danmakuSpeedToDuration, useArtplayer } from '../composables/useArtplayer'
+import { api, isAborted } from '../api'
+import { findNext, setCurrent, upNext } from '../composables/useUpNext'
+import { saveHistory, savePrefs, store, toast } from '../store'
+import { formatDuration } from '../utils/format'
+
+const props = defineProps({
+  detail: { type: Object, required: true },
+  cid: { type: Number, default: 0 },
+  bangumi: { type: Boolean, default: false },
+  subtitles: { type: Array, default: () => [] },
+  activeSubtitle: { type: String, default: '' },
+  startTime: { type: Number, default: 0 },
+  autoplay: { type: Boolean, default: true }
+})
+const emit = defineEmits(['subtitle-change', 'request-asr', 'switching'])
+
+const player = useArtplayer()
+const router = useRouter()
+const stage = ref(null)
+const danmakuMount = ref(null)
+const play = ref(null)
+const loading = ref(true)
+const error = ref('')
+const settingsOpen = ref(false)
+const currentQn = ref(0)
+const currentAudio = ref(0)
+const audioOnly = ref(false)
+const compat = ref({ active: false, progress: 0, message: '' })
+const danmakuCount = ref(0)
+const danmakuLoaded = ref(false)
+const timeLabel = ref('00:00')
+const durationLabel = ref('00:00')
+const sponsorSegments = ref([])
+const silenceSegments = ref([])
+const silenceLoading = ref(false)
+const subtitleKey = ref(props.activeSubtitle || '')
+
+const AUTO_NEXT_SECONDS = 5
+const autoNext = ref(null)
+const autoNextLeft = ref(0)
+let autoNextTimer = null
+
+let art = null
+let danmakuItems = []
+let saveTimer = null
+let resumeTime = props.startTime || 0
+let pendingSeek = resumeTime
+let lastSaved = 0
+let unmounted = false
+let cancelled = false
+
+const prefs = computed(() => store.prefs)
+const qualities = computed(() => (play.value && play.value.qualities) || [])
+const audios = computed(() => (play.value && play.value.audios) || [])
+const isDash = computed(() => Boolean(play.value && play.value.dash))
+const modeLabel = computed(() => {
+  if (audioOnly.value) return '仅音频'
+  if (directPlaying.value) return '直链 MP4'
+  if (compat.value.active) return '兼容模式'
+  if (isDash.value) return 'DASH'
+  return '单流直连'
+})
+const danmakuAvailable = computed(() => danmakuCount.value > 0)
+
+function bvid() {
+  return props.detail.bvid
+}
+
+function mpdUrl() {
+  return api.mpd(bvid(), {
+    cid: props.cid,
+    qn: currentQn.value || undefined,
+    audio: currentAudio.value || undefined,
+    bangumi: props.bangumi
+  })
+}
+
+function audioStream() {
+  const list = audios.value
+  if (!list.length) return null
+  return list.find((item) => item.id === currentAudio.value) || list[0]
+}
+
+async function applySource({ resume = true } = {}) {
+  if (!play.value) return
+  directPlaying.value = false
+  const time = resume ? currentTime() : 0
+  if (time > 0) pendingSeek = time
+  emit('switching', true)
+  try {
+    if (audioOnly.value) {
+      const stream = audioStream()
+      if (!stream) throw new Error('该视频没有独立音轨，无法仅音频播放')
+      mount(stream.url, 'audio')
+    } else if (isDash.value) {
+      mount(mpdUrl(), 'mpd')
+    } else {
+      const durl = (play.value.durl || [])[0]
+      if (!durl) throw new Error('没有可用的播放地址')
+      mount(durl.url, '')
+    }
+  } catch (err) {
+    handleFatal(err)
+  } finally {
+    emit('switching', false)
+  }
+}
+
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4]
+const SPEED_BOOST = 3
+const speed = ref(Number(prefs.value.playbackSpeed) || 1)
+const speedMenu = ref(false)
+const boosting = ref(false)
+const speedBtn = ref(null)
+const speedPos = ref({})
+let speedHoldTimer = null
+let boostPrev = 1
+
+function applySpeed(rate, { persist = true } = {}) {
+  const value = Math.min(4, Math.max(0.25, Number(rate) || 1))
+  speed.value = value
+  if (art && art.video) {
+    try {
+      art.video.playbackRate = value
+      art.video.preservesPitch = true
+    } catch {
+
+    }
+  }
+  if (persist) savePrefs({ playbackSpeed: value }, { silent: true })
+}
+
+function pickSpeed(value) {
+  applySpeed(value)
+  speedMenu.value = false
+  toast(value === 1 ? '已恢复 1× 速度' : `播放速度 ${value}×`, 'info', 1200)
+}
+
+function placeSpeedMenu() {
+  const el = speedBtn.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const width = 236
+  const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
+  speedPos.value = {
+    position: 'fixed',
+    left: left + 'px',
+    bottom: window.innerHeight - rect.top + 8 + 'px',
+    width: width + 'px'
+  }
+}
+
+function toggleSpeedMenu() {
+  if (speedMenu.value) {
+    speedMenu.value = false
+    return
+  }
+  placeSpeedMenu()
+  speedMenu.value = true
+}
+
+function closeSpeedMenu(event) {
+  if (!speedMenu.value) return
+  const el = speedBtn.value
+  if (event && el && el.contains(event.target)) return
+  speedMenu.value = false
+}
+
+function stepSpeed(delta) {
+  const index = SPEEDS.findIndex((item) => item === speed.value)
+  const next = index < 0 ? 0 : Math.min(SPEEDS.length - 1, Math.max(0, index + delta))
+  pickSpeed(SPEEDS[next])
+}
+
+function onSpeedDown() {
+  speedHoldTimer = setTimeout(() => {
+    speedHoldTimer = null
+    boostPrev = speed.value
+    boosting.value = true
+    applySpeed(SPEED_BOOST, { persist: false })
+  }, 320)
+}
+
+function onSpeedUp() {
+  if (speedHoldTimer) {
+    clearTimeout(speedHoldTimer)
+    speedHoldTimer = null
+    toggleSpeedMenu()
+    return
+  }
+  if (boosting.value) {
+    boosting.value = false
+    applySpeed(boostPrev, { persist: false })
+  }
+}
+
+function onSpeedLeave() {
+  if (speedHoldTimer) {
+    clearTimeout(speedHoldTimer)
+    speedHoldTimer = null
+  }
+  if (boosting.value) {
+    boosting.value = false
+    applySpeed(boostPrev, { persist: false })
+  }
+}
+
+function mount(url, type) {
+  destroyArt()
+  if (!stage.value) return
+  art = player.mount(stage.value, {
+    url,
+    type,
+    poster: props.detail.cover || '',
+    autoplay: props.autoplay,
+    danmaku: {
+      enabled: prefs.value.danmaku !== false,
+      opacity: prefs.value.danmakuOpacity,
+      fontSize: prefs.value.danmakuFontSize,
+      speed: prefs.value.danmakuSpeed,
+      area: prefs.value.danmakuArea,
+      mount: danmakuMount.value
+    }
+  })
+  bindEvents()
+  applySpeed(speed.value, { persist: false })
+  if (danmakuItems.length) pushDanmaku(danmakuItems)
+  if (subtitleKey.value) applySubtitle(subtitleKey.value)
+}
+
+function destroyArt() {
+  if (!art) return
+  art = null
+  player.destroy()
+}
+
+function currentTime() {
+  if (!art) return pendingSeek || 0
+  const value = Number(art.currentTime) || 0
+  return Number.isFinite(value) ? value : 0
+}
+
+function seekTo(seconds) {
+  pendingSeek = Math.max(0, Number(seconds) || 0)
+  if (art && art.duration) {
+    art.currentTime = Math.min(pendingSeek, Math.max(0, art.duration - 0.4))
+    if (!audioOnly.value) art.play().catch(() => {})
+  }
+}
+
+function bindEvents() {
+  if (!art) return
+  art.on('ready', () => {
+    if (pendingSeek > 1) {
+      try {
+        art.currentTime = Math.min(pendingSeek, Math.max(0, (art.duration || pendingSeek) - 0.4))
+      } catch {
+
+      }
+    }
+    pendingSeek = 0
+    durationLabel.value = formatDuration(art.duration || props.detail.duration || 0)
+    if (props.autoplay) art.play().catch(() => {})
+  })
+  art.on('video:timeupdate', onTimeUpdate)
+  art.on('video:ended', () => {
+    saveProgress(true)
+    if (sleepMinutes.value === -1) {
+      sleepMinutes.value = 0
+      toast('这一集播完，已按睡眠定时暂停', 'info', 2400)
+      return
+    }
+    startAutoNext()
+  })
+  art.on('pause', () => saveProgress(true))
+  art.on('video:loadedmetadata', () => {
+    durationLabel.value = formatDuration(art.duration || props.detail.duration || 0)
+  })
+  art.on('dash-error', () => {
+    if (!compat.value.active && !audioOnly.value) fallbackCompat('DASH 播放失败')
+  })
+}
+
+function onTimeUpdate() {
+  if (!art) return
+  const time = Number(art.currentTime) || 0
+
+  if (autoNext.value && art.duration && time < Number(art.duration) - 2) clearAutoNext()
+  timeLabel.value = formatDuration(time)
+  if (Math.abs(time - lastSaved) >= 10) saveProgress(false)
+  skipSilence(time)
+  skipSponsor(time)
+}
+
+function skipSilence(time) {
+  if (!prefs.value.skipSilence || !silenceSegments.value.length || !art) return
+  const hit = silenceSegments.value.find((seg) => time >= seg.start && time < seg.end - 0.25)
+  if (hit) art.currentTime = Math.min(hit.end + 0.05, art.duration || hit.end + 0.05)
+}
+
+function skipSponsor(time) {
+  if (!prefs.value.skipSponsor || !sponsorSegments.value.length) return
+  const hit = sponsorSegments.value.find((seg) => time >= seg.start && time < seg.end - 0.3)
+  if (hit && art) {
+    art.currentTime = Math.min(hit.end + 0.2, art.duration || hit.end + 0.2)
+    toast('已跳过赞助片段', 'info', 1600)
+  }
+}
+
+function saveProgress(final) {
+  if (!art) return
+  const time = Number(art.currentTime) || 0
+  const duration = Number(art.duration) || Number(props.detail.duration) || 0
+  if (!time || !duration) return
+  if (!final && Math.abs(time - lastSaved) < 9) return
+  lastSaved = time
+  saveHistory({
+    bvid: bvid(),
+    cid: props.cid,
+    title: props.detail.title || '',
+    cover: props.detail.cover || '',
+    owner_name: (props.detail.owner && props.detail.owner.name) || '',
+    owner_mid: (props.detail.owner && props.detail.owner.mid) || 0,
+    duration: Math.round(duration),
+    progress: Math.round(time),
+    page: pageOfCid()
+  })
+}
+
+function clearAutoNext() {
+  if (autoNextTimer) {
+    clearInterval(autoNextTimer)
+    autoNextTimer = null
+  }
+  autoNext.value = null
+  autoNextLeft.value = 0
+}
+
+function startAutoNext() {
+  clearAutoNext()
+  if (!upNext.autoplay) return
+  const next = findNext()
+  if (!next || !next.bvid) return
+  autoNext.value = next
+  autoNextLeft.value = AUTO_NEXT_SECONDS
+  autoNextTimer = setInterval(() => {
+    autoNextLeft.value -= 1
+    if (autoNextLeft.value <= 0) playAutoNext()
+  }, 1000)
+}
+
+function playAutoNext() {
+  const target = autoNext.value
+  clearAutoNext()
+  if (!target || !target.bvid) return
+  setCurrent(target.bvid)
+  router.push('/video/' + target.bvid)
+}
+
+function cancelAutoNext() {
+  if (!autoNext.value) return
+  clearAutoNext()
+  toast('已取消自动连播', 'info', 1600)
+}
+
+function mapMode(mode) {
+  if (Number(mode) === 5) return 1
+  if (Number(mode) === 4) return 2
+  return 0
+}
+
+async function loadDanmaku() {
+  if (!props.cid) return
+  try {
+    const data = await api.danmaku(bvid(), props.cid)
+    const items = (data.items || [])
+      .filter((item) => item && item.text)
+      .map((item) => ({
+        time: Number(item.t) || 0,
+        text: String(item.text),
+
+        color: '#' + Number(item.color || 16777215).toString(16).padStart(6, '0'),
+        mode: mapMode(item.mode),
+        size: Number(item.size) || 25
+      }))
+    danmakuItems = items
+    danmakuCount.value = items.length
+    if (items.length) pushDanmaku(items)
+  } catch (err) {
+    if (!isAborted(err)) console.warn('[BiliDock] 弹幕加载失败', err)
+  }
+}
+
+function danmakuPlugin() {
+  if (!art || !art.plugins) return null
+  return art.plugins.artplayerPluginDanmuku || null
+}
+
+function pushDanmaku(items) {
+  const plugin = danmakuPlugin()
+  if (!plugin || !items.length) return
+  try {
+    const result = plugin.load(items)
+    if (result && typeof result.then === 'function') {
+      result
+        .then(() => {
+          danmakuLoaded.value = true
+        })
+        .catch((err) => {
+          console.warn('[BiliDock] 弹幕载入失败', err)
+          danmakuLoaded.value = false
+        })
+    } else {
+      danmakuLoaded.value = true
+    }
+  } catch (err) {
+    console.warn('[BiliDock] 弹幕载入失败', err)
+  }
+}
+
+function syncDanmaku() {
+  const plugin = danmakuPlugin()
+  if (!plugin) return
+  try {
+    plugin.config({
+      danmuku: [],
+      speed: danmakuSpeedToDuration(prefs.value.danmakuSpeed),
+      opacity: prefs.value.danmakuOpacity,
+      fontSize: prefs.value.danmakuFontSize,
+      margin: [0, danmakuMarginBottom(prefs.value.danmakuArea)]
+    })
+    if (prefs.value.danmaku === false) plugin.hide()
+    else plugin.show()
+    if (stage.value) stage.value.dataset.dmSync = 'ok'
+  } catch (err) {
+    if (stage.value) stage.value.dataset.dmSync = String((err && err.message) || err)
+    console.warn('[BiliDock] 弹幕设置同步失败', err)
+  }
+}
+
+function subtitleMeta(key) {
+  return props.subtitles.find((item) => item.key === key) || null
+}
+
+function applySubtitle(key) {
+  subtitleKey.value = key || ''
+  emit('subtitle-change', subtitleKey.value)
+  if (!art || !art.subtitle) return
+  const meta = subtitleMeta(key)
+  if (!meta) {
+    try {
+      art.subtitle.show = false
+    } catch {
+
+    }
+    return
+  }
+  try {
+    art.subtitle.switch(meta.url, { name: meta.label, type: 'srt' })
+    art.subtitle.show = true
+  } catch (err) {
+    console.warn('[BiliDock] 字幕载入失败', err)
+    toast('字幕载入失败', 'error')
+  }
+}
+
+async function fallbackCompat(reason) {
+  if (compat.value.active || cancelled) return
+
+  compat.value = { active: true, progress: 0.35, message: reason + '，正在尝试免转码直链…' }
+  try {
+    const data = await api.progressive(bvid(), {
+      cid: props.cid,
+      qn: currentQn.value || prefs.value.quality || 80
+    })
+    if (data && data.url && !cancelled) {
+      compat.value = { active: true, progress: 1, message: '已切换到直链（免转码）' }
+      mount(data.url, '')
+      return
+    }
+  } catch {
+
+  }
+  if (cancelled) return
+  compat.value = { active: true, progress: 0, message: reason + '，正在切换服务器合并模式…' }
+  destroyArt()
+  try {
+    const job = await api.createDownloadJob({
+      bvid: bvid(),
+      cid: props.cid,
+      qn: currentQn.value || prefs.value.quality || 80,
+      audioQn: currentAudio.value || 0,
+      type: 'video',
+      title: props.detail.title || '',
+      page: pageOfCid(),
+      bangumi: props.bangumi
+    })
+    await waitJob(job.id)
+  } catch (err) {
+    compat.value.active = false
+    handleFatal(err)
+  }
+}
+
+function waitJob(id) {
+  return new Promise((resolve, reject) => {
+    const tick = async () => {
+      if (cancelled) return reject(new Error('已取消'))
+      try {
+        const job = await api.downloadJob(id)
+        compat.value.progress = Number(job.progress) || 0
+        if (job.status === 'done') {
+          compat.value = { active: true, progress: 1, message: '已切换兼容模式' }
+          mount(api.downloadFileUrl(id), '')
+          if (pendingSeek > 1 && art) {
+            art.on('ready', () => {
+              try {
+                art.currentTime = pendingSeek
+              } catch {
+
+              }
+            })
+          }
+          return resolve(job)
+        }
+        if (job.status === 'error' || job.status === 'cancelled') {
+          return reject(new Error(job.message || '合并失败'))
+        }
+        setTimeout(tick, 1200)
+      } catch (err) {
+        reject(err)
+      }
+    }
+    tick()
+  })
+}
+
+function pageOfCid() {
+  const pages = props.detail.pages || []
+  const hit = pages.find((item) => item.cid === props.cid)
+  return hit ? hit.page : 1
+}
+
+function handleFatal(err) {
+  if (isAborted(err)) return
+  error.value = (err && err.message) || '播放失败'
+  loading.value = false
+}
+
+function pickStreams() {
+  const data = play.value
+  if (!data) return
+  const list = data.qualities || []
+  const wanted = Number(prefs.value.quality) || 0
+  const exact = list.find((item) => item.id === wanted)
+  const lower = list.filter((item) => item.id <= wanted).sort((a, b) => b.id - a.id)[0]
+  const chosen = exact || lower || list[0]
+  currentQn.value = chosen ? chosen.id : 0
+  const audioList = data.audios || []
+  const audioWanted = Number(prefs.value.audioQuality) || 0
+  const audioExact = audioList.find((item) => item.id === audioWanted)
+  const best = audioList.slice().sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0))[0]
+  currentAudio.value = (audioExact || best || {}).id || 0
+}
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  cancelled = false
+  try {
+    const qn = Number(prefs.value.quality) || 120
+    const data = await api.playurl(bvid(), { cid: props.cid, qn, bangumi: props.bangumi })
+    if (cancelled) return
+    play.value = data
+    pickStreams()
+    loading.value = false
+    pendingSeek = pendingSeek || props.startTime || 0
+    await applySource()
+    if (data.dash) loadDanmaku()
+    loadSponsor()
+    loadSilence()
+  } catch (err) {
+    if (isAborted(err)) return
+    if (err && err.code === 'no_dash') {
+      await fallbackCompat('该视频没有 DASH 流')
+      return
+    }
+    handleFatal(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadSponsor() {
+  if (!prefs.value.skipSponsor) return
+  try {
+    const data = await api.sponsor(bvid())
+    sponsorSegments.value = (data.segments || []).filter((seg) => seg.end > seg.start)
+  } catch {
+    sponsorSegments.value = []
+  }
+}
+
+function onRulePref({ key, value }) {
+  savePrefs({ [key]: value })
+  if (key === 'skipSponsor') {
+    sponsorSegments.value = []
+    if (value) loadSponsor()
+  }
+  if (key === 'skipSilence') {
+    silenceSegments.value = []
+    if (value) loadSilence(true)
+  }
+}
+
+async function loadSilence(force = false) {
+  if (!prefs.value.skipSilence) {
+    silenceSegments.value = []
+    return
+  }
+  if (silenceLoading.value) return
+  silenceLoading.value = true
+  try {
+    const data = await api.silence(bvid(), {
+      cid: props.cid,
+      noiseDb: prefs.value.silenceDb,
+      minSeconds: prefs.value.silenceMin
+    })
+    silenceSegments.value = (data.segments || []).filter((seg) => seg.end - seg.start > 0.2)
+    if (force || data.count) {
+      toast(data.count ? `已识别 ${data.count} 段无声，播放时自动跳过` : '未发现明显无声片段', 'info', 2600)
+    }
+  } catch (err) {
+    silenceSegments.value = []
+    if (force) toast(err.message || '静音分析失败', 'error', 2600)
+  } finally {
+    silenceLoading.value = false
+  }
+}
+
+async function switchQuality(qn) {
+  if (qn === currentQn.value) return
+  currentQn.value = qn
+  settingsOpen.value = false
+  savePrefs({ quality: qn }, { silent: true })
+  await applySource()
+  toast('已切换清晰度', 'success', 1500)
+}
+
+async function switchAudio(id) {
+  if (id === currentAudio.value) return
+  currentAudio.value = id
+  settingsOpen.value = false
+  await applySource()
+  toast('已切换音轨', 'success', 1500)
+}
+
+async function toggleAudioOnly(value) {
+  audioOnly.value = value
+  settingsOpen.value = false
+  await applySource()
+}
+
+function onDanmakuPrefs(patch) {
+  savePrefs(patch, { silent: true })
+  syncDanmaku()
+}
+
+function toggleDanmaku() {
+  const next = prefs.value.danmaku === false
+  savePrefs({ danmaku: next }, { silent: true })
+  syncDanmaku()
+  toast(next ? '弹幕已开启' : '弹幕已关闭', 'info', 1400)
+}
+
+const castOpen = ref(false)
+const castBusy = ref(false)
+const directPlaying = ref(false)
+
+const sleepMinutes = ref(0)
+const sleepLeft = ref(0)
+let sleepTimer = null
+
+function clearSleepTimer() {
+  if (sleepTimer) {
+    clearInterval(sleepTimer)
+    sleepTimer = null
+  }
+}
+
+function setSleepTimer(minutes) {
+  clearSleepTimer()
+  sleepMinutes.value = minutes
+  sleepLeft.value = minutes > 0 ? minutes * 60 : 0
+  if (minutes === 0) {
+    toast('已关闭睡眠定时', 'info', 1800)
+    return
+  }
+  if (minutes === -1) {
+    toast('这一集播完后自动暂停', 'info', 2200)
+    return
+  }
+  toast('睡眠定时 ' + minutes + ' 分钟', 'info', 2000)
+  sleepTimer = setInterval(() => {
+    sleepLeft.value -= 1
+    if (sleepLeft.value <= 0) {
+      clearSleepTimer()
+      sleepMinutes.value = 0
+      if (art) art.pause()
+      toast('睡眠定时到点，已暂停', 'info', 2600)
+    }
+  }, 1000)
+}
+
+const sleepLabel = computed(() => {
+  if (!sleepMinutes.value) return ''
+  if (sleepMinutes.value === -1) return '播完暂停'
+  const m = Math.floor(sleepLeft.value / 60)
+  const sec = sleepLeft.value % 60
+  return '睡眠 ' + m + ':' + (sec < 10 ? '0' + sec : String(sec))
+})
+
+function openCast() {
+  castOpen.value = true
+}
+
+async function playDirect(url) {
+  const resumeAt = currentTime()
+  pendingSeek = resumeAt > 1 ? resumeAt : pendingSeek
+  compat.value = { active: false, progress: 0, message: '' }
+  directPlaying.value = true
+
+  const isHls = /\.m3u8(\?|$)/i.test(url)
+  mount(url, isHls ? 'm3u8' : '')
+  directPlaying.value = !isHls
+  toast(isHls ? '已切到直封 HLS（不转码，音画一体）' : '已切到免转码直链（音画一体，无转码）', 'info', 2600)
+}
+
+function onKeydown(event) {
+  if (event.target && /input|textarea|select/i.test(event.target.tagName)) return
+  if (settingsOpen.value) {
+    if (event.key === 'Escape') settingsOpen.value = false
+    return
+  }
+  if (!art) return
+  switch (event.key.toLowerCase()) {
+    case ' ':
+    case 'k':
+      event.preventDefault()
+      art.toggle()
+      break
+    case 'arrowleft':
+      art.currentTime = Math.max(0, art.currentTime - 5)
+      break
+    case 'arrowright':
+      art.currentTime = Math.min(art.duration || 0, art.currentTime + 5)
+      break
+    case 'arrowup':
+      art.volume = Math.min(1, Number(art.volume) + 0.08)
+      break
+    case 'arrowdown':
+      art.volume = Math.max(0, Number(art.volume) - 0.08)
+      break
+    case 'f':
+      art.fullscreen = !art.fullscreen
+      break
+    case 'm':
+      art.muted = !art.muted
+      break
+    case 'd':
+      toggleDanmaku()
+      break
+    case '[':
+      stepSpeed(-1)
+      break
+    case ']':
+      stepSpeed(1)
+      break
+    case '\\':
+      pickSpeed(1)
+      break
+    default:
+      break
+  }
+}
+
+onMounted(async () => {
+  await load()
+  window.addEventListener('keydown', onKeydown)
+  saveTimer = setInterval(() => saveProgress(false), 15000)
+})
+
+watch(speedMenu, (open) => {
+  if (open) {
+    window.addEventListener('pointerdown', closeSpeedMenu, true)
+    window.addEventListener('scroll', closeSpeedMenu, true)
+    window.addEventListener('resize', placeSpeedMenu)
+  } else {
+    window.removeEventListener('pointerdown', closeSpeedMenu, true)
+    window.removeEventListener('scroll', closeSpeedMenu, true)
+    window.removeEventListener('resize', placeSpeedMenu)
+  }
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
+  cancelled = true
+  window.removeEventListener('keydown', onKeydown)
+  clearAutoNext()
+  clearSleepTimer()
+  if (speedHoldTimer) {
+    clearTimeout(speedHoldTimer)
+    speedHoldTimer = null
+  }
+  if (saveTimer) clearInterval(saveTimer)
+  saveProgress(true)
+  destroyArt()
+})
+
+watch(
+  () => [props.cid, props.bangumi],
+  () => {
+    if (unmounted) return
+    clearAutoNext()
+    pendingSeek = 0
+    danmakuItems = []
+    danmakuCount.value = 0
+    danmakuLoaded.value = false
+    load()
+  }
+)
+
+watch(
+  () => props.activeSubtitle,
+  (value) => {
+    if (value !== subtitleKey.value) applySubtitle(value)
+  }
+)
+
+watch(
+  () => [prefs.value.danmaku, prefs.value.danmakuOpacity, prefs.value.danmakuFontSize, prefs.value.danmakuSpeed, prefs.value.danmakuArea],
+  () => syncDanmaku()
+)
+
+defineExpose({ seekTo, currentTime, toggleDanmaku })
+</script>
+
+<template>
+  <div class="player-shell">
+    <div ref="stage" class="player-stage" :class="{ 'is-audio': audioOnly }" />
+    <div ref="danmakuMount" class="danmaku-mount" aria-hidden="true" />
+
+    <div v-if="autoNext" class="autonext-overlay" role="dialog" aria-label="自动连播倒计时">
+      <div class="autonext-card">
+        <span class="autonext-kicker">自动连播 · {{ autoNextLeft }} 秒后播放</span>
+        <span class="autonext-bar" aria-hidden="true">
+          <span :style="{ width: Math.max(0, (autoNextLeft / AUTO_NEXT_SECONDS) * 100) + '%' }" />
+        </span>
+        <strong class="autonext-title">{{ autoNext.title || autoNext.bvid }}</strong>
+        <span v-if="autoNext.owner_name" class="autonext-owner">{{ autoNext.owner_name }}</span>
+        <div class="autonext-act">
+          <button class="btn btn-sm btn-primary" type="button" @click="playAutoNext">立即播放</button>
+          <button class="btn btn-sm" type="button" @click="cancelAutoNext">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="audioOnly" class="audio-cover">
+      <img v-if="detail.cover" :src="detail.cover" :alt="detail.title" />
+      <div class="audio-meta">
+        <strong>{{ detail.title }}</strong>
+        <span>{{ (detail.owner && detail.owner.name) || '' }}</span>
+      </div>
+    </div>
+
+    <div v-if="loading" class="player-mask">
+      <span class="spinner-lg" />
+      <p>正在获取播放地址…</p>
+    </div>
+
+    <div v-else-if="error" class="player-mask error">
+      <AppIcon name="alert" :size="30" />
+      <p>{{ error }}</p>
+      <div class="mask-actions">
+        <button class="btn btn-sm" type="button" @click="load"><AppIcon name="refresh" :size="14" />重试</button>
+        <button class="btn btn-sm btn-primary" type="button" @click="emit('request-asr')">AI 转写音频</button>
+      </div>
+    </div>
+
+    <div v-else-if="compat.active && compat.progress < 1" class="player-mask">
+      <span class="spinner-lg" />
+      <p>{{ compat.message }}</p>
+      <div class="mask-progress"><span :style="{ width: Math.round(compat.progress * 100) + '%' }" /></div>
+      <small>服务器正在用 ffmpeg 合并音视频，通常需要 10~60 秒</small>
+    </div>
+
+    <div class="player-bar">
+      <div class="bar-left">
+        <span class="mode-tag" :class="{ blue: modeLabel === 'DASH' || directPlaying }">{{ modeLabel }}</span>
+        <span class="bar-time">{{ timeLabel }} / {{ durationLabel }}</span>
+        <span v-if="sleepLabel" class="mode-tag pink" :title="'睡眠定时已开启，点击取消'" @click="setSleepTimer(0)">
+          {{ sleepLabel }}
+        </span>
+        <span v-if="danmakuAvailable" class="bar-danmaku">
+          <AppIcon name="danmaku" :size="13" /> {{ danmakuCount }}
+        </span>
+      </div>
+      <div class="bar-right">
+        <div class="speed-wrap">
+          <button
+            ref="speedBtn"
+            class="btn btn-sm btn-ghost speed-btn"
+            :class="{ boosting }"
+            type="button"
+            title="点击选倍速；长按临时 3× 加速，松手还原"
+            @pointerdown="onSpeedDown"
+            @pointerup="onSpeedUp"
+            @pointerleave="onSpeedLeave"
+            @contextmenu.prevent
+          >
+            <AppIcon name="clock" :size="15" />
+            {{ boosting ? SPEED_BOOST + '× 加速中' : speed + '×' }}
+          </button>
+          <Teleport to="body">
+            <div
+              v-if="speedMenu"
+              class="speed-menu speed-menu-float"
+              :style="speedPos"
+              role="menu"
+              aria-label="播放倍速"
+              @pointerdown.stop
+            >
+              <button
+                v-for="item in SPEEDS"
+                :key="item"
+                class="speed-item"
+                :class="{ active: item === speed }"
+                type="button"
+                role="menuitem"
+                @click="pickSpeed(item)"
+              >
+                {{ item }}×
+              </button>
+              <p class="speed-hint">长按「倍速」按钮可临时 3× 加速</p>
+            </div>
+          </Teleport>
+        </div>
+        <button class="btn btn-sm btn-ghost" type="button" :title="prefs.danmaku === false ? '开启弹幕' : '关闭弹幕'" @click="toggleDanmaku">
+          <AppIcon name="danmaku" :size="15" />
+          {{ prefs.danmaku === false ? '弹幕已关' : '弹幕开' }}
+        </button>
+        <button
+          class="btn btn-sm btn-ghost"
+          type="button"
+          :disabled="castBusy"
+          title="免转码直链：音画一体的 mp4，可投屏 / 复制 / 直接用直链播放"
+          @click="openCast"
+        >
+          <AppIcon name="tv" :size="15" /> 直链投屏
+        </button>
+        <button class="btn btn-sm btn-ghost" type="button" @click="emit('request-asr')">
+          <AppIcon name="sparkles" :size="15" /> AI 转写
+        </button>
+        <button class="btn btn-sm" type="button" @click="settingsOpen = true">
+          <AppIcon name="settings" :size="15" /> 设置
+        </button>
+      </div>
+    </div>
+
+    <CastDialog
+      v-if="castOpen"
+      :bvid="bvid()"
+      :cid="props.cid"
+      :title="props.detail.title || ''"
+      @close="castOpen = false"
+      @play="playDirect"
+    />
+
+    <PlayerSettings
+      v-if="settingsOpen"
+      :qualities="qualities"
+      :audios="audios"
+      :current-quality="currentQn"
+      :current-audio="currentAudio"
+      :subtitles="subtitles"
+      :current-subtitle="subtitleKey"
+      :prefs="prefs"
+      :source-mode="isDash ? 'dash' : compat.active ? 'compat' : 'direct'"
+      :audio-only="audioOnly"
+      :loading="loading"
+      :sleep-minutes="sleepMinutes"
+      @close="settingsOpen = false"
+      @quality="switchQuality"
+      @audio="switchAudio"
+      @subtitle="applySubtitle"
+      @danmaku="onDanmakuPrefs"
+      @audio-only="toggleAudioOnly"
+      @sleep="setSleepTimer"
+      @pref="onRulePref"
+    />
+  </div>
+</template>
+
+<style scoped>
+.player-shell {
+  position: relative;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: #000;
+
+  --player-h: min(68vh, calc(100vh - 200px));
+  width: min(100%, calc(var(--player-h) * 16 / 9));
+  margin-inline: auto;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.34), 0 30px 66px -34px rgba(0, 0, 0, 0.9);
+}
+.player-stage {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+.danmaku-mount {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+}
+.player-stage.is-audio {
+  opacity: 0;
+  height: 0;
+  aspect-ratio: auto;
+  min-height: 0;
+}
+.player-stage :deep(.art-video-player) {
+  width: 100%;
+  height: 100%;
+}
+.audio-cover {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 48px 24px;
+  background: radial-gradient(600px 300px at 50% 0%, rgba(251, 114, 153, 0.18), transparent 70%), #0b0d12;
+}
+.audio-cover img {
+  width: 200px;
+  height: 200px;
+  object-fit: cover;
+  border-radius: 16px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+}
+.audio-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+.audio-meta strong {
+  font-size: 15px;
+  max-width: 520px;
+}
+.audio-meta span {
+  color: var(--text-weak);
+  font-size: 13px;
+}
+.player-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  background: rgba(8, 10, 14, 0.82);
+  backdrop-filter: blur(4px);
+  color: var(--text);
+  z-index: 5;
+}
+.player-mask p {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-weak);
+  max-width: 520px;
+}
+.player-mask.error {
+  color: #fca5a5;
+}
+.mask-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+.mask-progress {
+  width: min(320px, 70%);
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.mask-progress span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #fb7299, #00aeec);
+  transition: width 0.4s ease;
+}
+.speed-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.speed-btn.boosting {
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+.speed-item {
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  background: transparent;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.speed-item:hover {
+  background: var(--bg-soft);
+  color: var(--text);
+}
+.speed-item.active {
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-weight: 600;
+}
+.player-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.bar-left,
+.bar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.bar-time,
+.bar-danmaku {
+  font-size: 12px;
+  color: var(--text-weak);
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mode-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  background: rgba(251, 114, 153, 0.16);
+  color: #f9a8c4;
+  border: 1px solid rgba(251, 114, 153, 0.28);
+}
+.mode-tag.blue {
+  background: rgba(0, 174, 236, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(0, 174, 236, 0.3);
+}
+.autonext-overlay {
+  position: absolute;
+  inset: 0;
+
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 8, 12, 0.74);
+  backdrop-filter: blur(10px) saturate(160%);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  animation: autonext-in 0.2s var(--ease-soft);
+}
+.autonext-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(420px, 88%);
+  text-align: center;
+}
+.autonext-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--primary-strong);
+  font-variant-numeric: tabular-nums;
+}
+.autonext-bar {
+  display: block;
+  width: min(200px, 70%);
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.16);
+}
+.autonext-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--primary), var(--blue));
+  transition: width 1s linear;
+}
+.autonext-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.autonext-owner {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.autonext-act {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+}
+@keyframes autonext-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+</style>
+
+<style>
+
+.speed-menu-float {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  z-index: 3000;
+  animation: speed-pop 0.14s ease-out;
+}
+.speed-menu-float .speed-item {
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 4px;
+  font-size: 12px;
+  color: var(--text-2);
+  background: transparent;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.speed-menu-float .speed-item:hover {
+  background: var(--bg-soft);
+  color: var(--text);
+}
+.speed-menu-float .speed-item.active {
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-weight: 600;
+}
+.speed-menu-float .speed-hint {
+  grid-column: 1 / -1;
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--text-weak);
+  text-align: center;
+}
+@keyframes speed-pop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+</style>

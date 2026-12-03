@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+from urllib.parse import quote, urlparse
+
+ALLOWED_MEDIA_HOSTS = (
+    "bilivideo.com",
+    "bilivideo.cn",
+    "akamaized.net",
+    "mountaintoys.cn",
+    "hdslb.com",
+    "biliimg.com",
+    "bilibiliimg.com",
+    "bilibili.com",
+    "biliapi.net",
+    "szbdyd.com",
+)
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def sign(secret: str, value: str) -> str:
+    return hmac.new(secret.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def is_allowed(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in ALLOWED_MEDIA_HOSTS)
+
+
+def proxied(url: str, secret: str, *, endpoint: str = "/media") -> str:
+
+    if not url:
+        return ""
+    token = _b64(url.encode("utf-8"))
+    sig = sign(secret, url)
+    return f"{endpoint}?u={token}&sig={sig}"
+
+
+def image_proxied(url: str) -> str:
+    if not url:
+        return ""
+    return "/img?u=" + _b64(url.encode("utf-8"))
+
+
+def verify(secret: str, url: str, sig: str) -> bool:
+    if not url or not sig:
+        return False
+    return hmac.compare_digest(sign(secret, url), sig)
+
+
+def decode(token: str) -> str:
+    try:
+        return _unb64(token).decode("utf-8")
+    except Exception as exc:
+        raise ValueError("invalid media token") from exc
+
+
+def stream_proxy_url(url: str, secret: str) -> str:
+    return proxied(url, secret, endpoint="/media")
+
+
+def hls_proxy_url(url: str, secret: str) -> str:
+    return proxied(url, secret, endpoint="/media/hls")
+
+
+def audio_proxy_url(url: str, secret: str) -> str:
+    return proxied(url, secret, endpoint="/media")
+
+
+def subtitle_filename(bvid: str, lang: str) -> str:
+    safe = "".join(ch for ch in lang if ch.isalnum() or ch in "-_") or "sub"
+    return f"{bvid}.{safe}.srt"
+
+
+def quote_url(url: str) -> str:
+    return quote(url, safe=":/?&=%#[]@!$'()*+,;~")

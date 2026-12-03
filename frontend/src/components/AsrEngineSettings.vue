@@ -1,0 +1,656 @@
+<script setup>
+
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import AppIcon from './AppIcon.vue'
+import { api, isAborted } from '../api'
+import { toast } from '../store'
+
+const props = defineProps({
+  asr: { type: Object, default: null },
+  health: { type: Object, default: null }
+})
+const emit = defineEmits(['saved'])
+
+const form = reactive({
+  provider: 'xfyun',
+  model: '',
+  device: 'auto',
+  computeType: 'auto',
+  language: 'auto',
+  xfyun: { appId: '', apiKey: '', apiSecret: '', host: '' },
+  openai: { baseUrl: '', apiKey: '', model: '', chatModel: '', timeout: 300 },
+  translate: { provider: 'bilibili', model: '', apiBase: '', apiKey: '' }
+})
+const saving = ref(false)
+const testing = ref('')
+const testResult = reactive({ provider: '', available: null, reason: '', model: '' })
+const trModels = ref([])
+const trAuto = ref('')
+const trError = ref('')
+
+const providers = computed(() => props.asr?.providers || [])
+const models = computed(() => props.asr?.models || {})
+const notes = computed(() => props.asr?.notes || {})
+const current = computed(() => providers.value.find((item) => item.id === form.provider) || null)
+const localModels = computed(() => models.value.local || [])
+const xfyunVariants = computed(() => models.value.xfyun || [])
+const translateOptions = computed(() => props.asr?.translate?.options || [])
+const trCurrentDesc = computed(() => {
+  const hit = translateOptions.value.find((item) => item.id === form.translate.provider)
+  return hit ? hit.desc || '' : ''
+})
+
+const localCatalog = ref([])
+const localDir = ref('')
+const ghProxy = ref('')
+const downloading = ref('')
+const downloadJob = ref('')
+const downloadProgress = ref(0)
+const downloadStage = ref('')
+
+const credValues = reactive({})
+const credMasked = computed(() => props.asr?.credentials || {})
+
+const localEngines = computed(() => providers.value.filter((item) => item.kind === 'local'))
+const onlineEngines = computed(() => providers.value.filter((item) => item.kind === 'online'))
+const otherEngines = computed(() => providers.value.filter((item) => item.kind === 'none'))
+
+const currentModels = computed(() => models.value[form.provider] || [])
+const currentCreds = computed(() => (current.value && current.value.credentials) || [])
+const LANG_LABELS = { zh: '中文', en: '英语', ja: '日语', ko: '韩语', yue: '粤语', auto: '自动' }
+const langText = (langs) => {
+  const list = Array.isArray(langs) ? langs : String(langs || '').split(/[,/\s]+/).filter(Boolean)
+  return list.map((item) => LANG_LABELS[item] || item).join(' / ') || '多语种'
+}
+
+const isSecretCred = (key) => ['apiKey', 'token', 'apiSecret', 'secretKey', 'appSecret'].includes(key)
+
+function credPlaceholder(cred) {
+  const stored = (credMasked.value[form.provider] || {})[cred.key]
+  if (stored) return `已配置（${stored}），留空则不修改`
+  return cred.placeholder || ''
+}
+
+function resetCredentials(provider) {
+  Object.keys(credValues).forEach((key) => delete credValues[key])
+  const meta = providers.value.find((item) => item.id === provider)
+  for (const cred of (meta && meta.credentials) || []) credValues[cred.key] = ''
+}
+
+async function loadLocalModels() {
+  try {
+    const data = await api.localModels()
+    localCatalog.value = data.items || []
+    localDir.value = data.dir || ''
+    ghProxy.value = data.ghProxy || ''
+  } catch (err) {
+    if (!isAborted(err)) localCatalog.value = []
+  }
+}
+
+async function downloadModel(modelId) {
+  if (downloading.value) return
+  downloading.value = modelId
+  downloadProgress.value = 0
+  downloadStage.value = '提交下载任务'
+  try {
+    const job = await api.downloadLocalModel(modelId)
+    downloadJob.value = job.id
+    await pollDownload(job.id)
+  } catch (err) {
+    toast(err.message || '下载失败', 'error')
+  } finally {
+    downloading.value = ''
+    downloadStage.value = ''
+  }
+}
+
+async function pollDownload(jobId) {
+  for (let i = 0; i < 600; i += 1) {
+    const job = await api.modelJob(jobId)
+    downloadProgress.value = Math.round((job.progress || 0) * 100)
+    downloadStage.value = job.stage || ''
+    if (job.status === 'done') {
+      toast('模型下载完成，可直接选择使用', 'success')
+      await loadLocalModels()
+      emit('saved')
+      return
+    }
+    if (job.status === 'error' || job.status === 'cancelled') {
+      toast(job.message || '下载失败', 'error')
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+  }
+}
+
+const trTesting = ref(false)
+const trTestResult = ref(null)
+const trProvider = ref('')
+
+async function testTranslate() {
+  trTesting.value = true
+  trTestResult.value = null
+  try {
+    trTestResult.value = await api.testTranslate()
+  } catch (err) {
+    trTestResult.value = { ok: false, error: err.message || '请求失败' }
+  } finally {
+    trTesting.value = false
+  }
+}
+const languageOptions = computed(() => props.asr?.languages || [
+  { value: 'auto', label: '自动检测' },
+  { value: 'zh', label: '中文' },
+  { value: 'en', label: '英语' },
+  { value: 'ja', label: '日语' },
+  { value: 'ko', label: '韩语' }
+])
+
+function syncFromProps() {
+  const a = props.asr
+  if (!a) return
+  form.provider = a.provider || 'xfyun'
+  form.model = a.model || ''
+  resetCredentials(form.provider)
+  form.device = a.device || 'auto'
+  form.computeType = a.computeType || 'auto'
+  form.language = a.language || 'auto'
+  const x = a.xfyun || {}
+  form.xfyun.appId = x.appId || ''
+  form.xfyun.apiKey = ''
+  form.xfyun.apiSecret = ''
+  form.xfyun.host = x.host || ''
+  const o = a.openai || {}
+  form.openai.baseUrl = o.baseUrl || ''
+  form.openai.apiKey = ''
+  form.openai.model = o.model || 'whisper-1'
+  form.openai.chatModel = o.chatModel || ''
+  form.openai.timeout = o.timeout || 300
+  const t = a.translate || {}
+  form.translate.provider = t.provider || 'bilibili'
+  form.translate.model = t.model || ''
+  form.translate.apiBase = t.apiBase || ''
+  form.translate.apiKey = ''
+}
+
+async function pick(provider) {
+  form.provider = provider
+  const meta = providers.value.find((item) => item.id === provider)
+  const list = (meta && meta.models) || []
+  const stillValid = list.some((item) => item.id === form.model)
+  if (!stillValid) form.model = list.length ? list[0].id : ''
+  if (meta && meta.id === 'xfyun') form.model = 'iat'
+  resetCredentials(provider)
+  if (meta && meta.kind === 'local') loadLocalModels()
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const creds = {}
+    for (const cred of currentCreds.value) {
+      const value = (credValues[cred.key] || '').trim()
+      if (!value) continue
+      creds[cred.key] = value
+    }
+    const payload = {
+      provider: form.provider,
+      credentials: Object.keys(creds).length ? { [form.provider]: creds } : {},
+      device: form.device,
+      computeType: form.computeType,
+      language: form.language,
+      xfyun: { appId: form.xfyun.appId, host: form.xfyun.host },
+      openai: {
+        baseUrl: form.openai.baseUrl,
+        model: form.openai.model,
+        chatModel: form.openai.chatModel,
+        timeout: Number(form.openai.timeout) || 300
+      },
+      translate: {
+        provider: form.translate.provider,
+        model: form.translate.model,
+        apiBase: form.translate.apiBase
+      }
+    }
+    if (form.provider !== 'xfyun') payload.model = form.model
+    else payload.model = 'iat'
+
+    if (form.xfyun.apiKey) payload.xfyun.apiKey = form.xfyun.apiKey
+    if (form.xfyun.apiSecret) payload.xfyun.apiSecret = form.xfyun.apiSecret
+    if (form.openai.apiKey) payload.openai.apiKey = form.openai.apiKey
+    if (form.translate.apiKey) payload.translate.apiKey = form.translate.apiKey
+    await api.saveAsrSettings(payload)
+    form.xfyun.apiKey = ''
+    form.xfyun.apiSecret = ''
+    form.openai.apiKey = ''
+    form.translate.apiKey = ''
+    resetCredentials(form.provider)
+    toast('转写与翻译配置已保存，下一次任务立即生效', 'success')
+    emit('saved')
+  } catch (err) {
+    toast(err.message || '保存失败', 'error')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function test() {
+  testing.value = form.provider
+  try {
+    const data = await api.testAsrEngine({ provider: form.provider })
+    testResult.provider = data.provider || form.provider
+    testResult.available = Boolean(data.available)
+    testResult.reason = data.reason || ''
+    testResult.model = data.model || ''
+    toast(testResult.available ? '引擎可用' : '引擎不可用：' + (testResult.reason || '原因未知'), testResult.available ? 'success' : 'error')
+  } catch (err) {
+    toast(err.message || '测试失败', 'error')
+  } finally {
+    testing.value = ''
+  }
+}
+
+async function loadTranslateModels() {
+  try {
+    const data = await api.translateModels()
+    trModels.value = data.models || []
+    trAuto.value = (data.auto && data.auto.model) || ''
+    trProvider.value = data.provider || ''
+    trError.value = data.live === false && data.error ? data.error : ''
+  } catch (err) {
+    if (!isAborted(err)) trError.value = err.message || '模型列表不可用'
+  }
+}
+
+watch(
+  () => form.translate.provider,
+  (value, old) => {
+    if (old && value !== old) trTestResult.value = null
+    loadTranslateModels()
+  }
+)
+
+watch(
+  () => [
+    props.asr && props.asr.provider,
+    props.asr && props.asr.model,
+    props.asr && props.asr.language,
+    props.asr && props.asr.translate && props.asr.translate.provider
+  ],
+  () => syncFromProps()
+)
+
+onMounted(() => {
+  syncFromProps()
+  loadTranslateModels()
+  loadLocalModels()
+})
+
+defineExpose({ syncFromProps })
+</script>
+
+<template>
+  <div class="asr-engine">
+    <div class="engine-picker">
+      <label class="field">
+        <span class="field-label">转写引擎</span>
+        <select class="select" :value="form.provider" @change="pick($event.target.value)">
+          <optgroup label="本地（离线，不上传）">
+            <option v-for="item in localEngines" :key="item.id" :value="item.id">{{ item.label }}</option>
+          </optgroup>
+          <optgroup label="在线（需 Key 或免 Key）">
+            <option v-for="item in onlineEngines" :key="item.id" :value="item.id">{{ item.label }}</option>
+          </optgroup>
+          <optgroup v-if="otherEngines.length" label="其它">
+            <option v-for="item in otherEngines" :key="item.id" :value="item.id">{{ item.label }}</option>
+          </optgroup>
+        </select>
+      </label>
+      <div v-if="current" class="engine-info">
+        <p class="engine-desc">{{ current.desc }}</p>
+        <span class="engine-state" :class="current.available === false ? 'off' : 'on'">
+          {{ current.available === false ? (current.reason || '不可用') : '可用' }}
+        </span>
+      </div>
+    </div>
+
+    <p v-if="notes[form.provider]" class="engine-note">{{ notes[form.provider] }}</p>
+
+    <div v-if="form.provider === 'local'" class="grid-2">
+      <label class="field">
+        <span class="field-label">本地模型</span>
+        <select v-model="form.model" class="select">
+          <option v-for="item in currentModels" :key="item.id" :value="item.id">{{ item.label }}</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">设备</span>
+        <select v-model="form.device" class="select">
+          <option value="auto">自动（有 GPU 用 GPU）</option>
+          <option value="cpu">CPU</option>
+          <option value="cuda">GPU (CUDA)</option>
+        </select>
+      </label>
+    </div>
+
+    <div v-if="form.provider === 'local'" class="local-models">
+      <div class="local-models-head">
+        <span class="field-label">模型下载（sherpa-onnx）</span>
+        <span class="local-hint">
+          GitHub 加速：{{ ghProxy === 'direct' ? '已关闭直连' : ghProxy || 'auto' }}
+          <template v-if="localDir"> · 目录 {{ localDir }}</template>
+        </span>
+      </div>
+      <ul class="local-list">
+        <li v-for="item in localCatalog" :key="item.id" class="local-item">
+          <div class="local-meta">
+            <span class="local-name">{{ item.label || item.id }}</span>
+            <span class="local-sub">{{ item.langLabels || langText(item.langs) }} · 约 {{ item.sizeMb }} MB</span>
+          </div>
+          <span v-if="item.installed" class="local-badge on">已下载</span>
+          <button
+            v-else
+            class="btn btn-sm btn-ghost"
+            type="button"
+            :disabled="Boolean(downloading)"
+            @click="downloadModel(item.id)"
+          >
+            {{ downloading === item.id ? `下载中 ${downloadProgress}%` : '下载' }}
+          </button>
+        </li>
+      </ul>
+      <p v-if="downloading" class="local-progress">{{ downloadStage }} {{ downloadProgress }}%</p>
+    </div>
+
+    <div v-else-if="form.provider === 'xfyun'" class="grid-2">
+      <label class="field">
+        <span class="field-label">听写服务</span>
+        <select class="select" :value="'iat'" disabled>
+          <option v-for="item in xfyunVariants" :key="item.id" :value="item.id">{{ item.label }}</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">APPID</span>
+        <input v-model="form.xfyun.appId" class="input" placeholder="100IME" />
+      </label>
+      <label class="field">
+        <span class="field-label">APIKey</span>
+        <input
+          v-model="form.xfyun.apiKey"
+          class="input"
+          type="password"
+          :placeholder="asr && asr.xfyun && asr.xfyun.hasCredentials ? '已配置（留空则不修改）' : '未配置'"
+        />
+      </label>
+      <label class="field">
+        <span class="field-label">APISecret</span>
+        <input
+          v-model="form.xfyun.apiSecret"
+          class="input"
+          type="password"
+          placeholder="留空则不修改"
+        />
+      </label>
+    </div>
+
+    <template v-else>
+      <div v-if="currentModels.length" class="grid-2">
+        <label class="field">
+          <span class="field-label">识别模型</span>
+          <select v-model="form.model" class="select">
+            <option v-for="item in currentModels" :key="item.id" :value="item.id">{{ item.label }}</option>
+          </select>
+        </label>
+      </div>
+      <div v-if="currentCreds.length" class="grid-2">
+        <label v-for="cred in currentCreds" :key="cred.key" class="field">
+          <span class="field-label">{{ cred.label }}</span>
+          <input
+            v-model="credValues[cred.key]"
+            class="input"
+            :type="isSecretCred(cred.key) ? 'password' : 'text'"
+            :placeholder="credPlaceholder(cred)"
+          />
+        </label>
+      </div>
+      <div v-if="form.provider === 'openai'" class="grid-2">
+        <label class="field">
+          <span class="field-label">对话模型（摘要 / 翻译）</span>
+          <input v-model="form.openai.chatModel" class="input" placeholder="gpt-4o-mini" />
+        </label>
+      </div>
+    </template>
+
+    <div class="engine-actions">
+      <label class="field engine-lang">
+        <span class="field-label">默认语言</span>
+        <select v-model="form.language" class="select">
+          <option v-for="item in languageOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+        </select>
+      </label>
+      <button class="btn btn-sm btn-ghost" type="button" :disabled="Boolean(testing)" @click="test">
+        <AppIcon name="check" :size="14" />{{ testing ? '测试中…' : '测试当前引擎' }}
+      </button>
+      <button class="btn btn-sm btn-primary" type="button" :disabled="saving" @click="save">
+        <AppIcon name="save" :size="14" />{{ saving ? '保存中…' : '保存并立即生效' }}
+      </button>
+    </div>
+
+    <p v-if="current && current.available === false && current.reason" class="engine-warn">
+      {{ current.label }} 当前不可用：{{ current.reason }}
+    </p>
+
+    <div class="translate-block">
+      <div class="section-sub"><h3>翻译</h3></div>
+      <div class="grid-2">
+        <label class="field">
+          <span class="field-label">翻译引擎</span>
+          <select v-model="form.translate.provider" class="select">
+            <option v-for="item in translateOptions" :key="item.id" :value="item.id">{{ item.label }}</option>
+          </select>
+        </label>
+        <label v-if="form.translate.provider === 'bilibili'" class="field">
+          <span class="field-label">翻译模型</span>
+          <select v-model="form.translate.model" class="select">
+            <option value="">自动（{{ trAuto || '引擎默认' }}）</option>
+            <option v-for="item in trModels" :key="item.id" :value="item.id">{{ item.id }} · {{ item.note }}</option>
+          </select>
+        </label>
+        <template v-if="form.translate.provider === 'openai'">
+          <label class="field">
+            <span class="field-label">接口地址</span>
+            <input v-model="form.translate.apiBase" class="input" placeholder="https://api.example.com/v1" />
+          </label>
+          <label class="field">
+            <span class="field-label">API Key</span>
+            <input
+              v-model="form.translate.apiKey"
+              class="input"
+              type="password"
+              :placeholder="asr && asr.translate && asr.translate.hasKey ? '已配置（留空则不修改）' : '可留空'"
+            />
+          </label>
+        </template>
+      </div>
+      <div class="translate-test">
+        <button class="btn btn-ghost btn-sm" type="button" :disabled="trTesting" @click="testTranslate">
+          <span v-if="trTesting" class="spinner" style="width: 12px; height: 12px" />
+          <AppIcon v-else name="sparkles" :size="14" />
+          测试翻译
+        </button>
+        <span v-if="trTestResult" class="translate-result" :class="{ bad: trTestResult.ok === false }">
+          {{ trTestResult.ok === false ? '不可用：' + trTestResult.error : '「' + trTestResult.source + '」→ ' + trTestResult.translated }}
+        </span>
+      </div>
+      <p class="engine-note">
+        <template v-if="form.translate.provider === 'bilibili'">
+          B 站官方开源模型，全部免 Key；模型列表从官方 <code>/models</code> 实时拉取，
+          <span v-if="trModels.length">当前推荐 {{ trAuto || '自动' }}（{{ trModels.length }} 个可用模型）</span>
+          <span v-else>暂时拿不到模型列表{{ trError ? '：' + trError : '' }}</span>
+        </template>
+        <template v-else>{{ trCurrentDesc || '免 Key 公共通道' }}</template>
+      </p>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.translate-test {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.translate-result {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.translate-result.bad {
+  color: var(--danger, #ff6b6b);
+}
+
+.asr-engine {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.engine-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.engine-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.local-models {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+}
+.local-models-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.local-hint {
+  font-size: 11px;
+  color: var(--text-weak);
+}
+.local-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.local-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.local-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.local-name {
+  font-size: 12px;
+  color: var(--text-1);
+}
+.local-sub {
+  font-size: 11px;
+  color: var(--text-weak);
+}
+.local-badge.on {
+  font-size: 11px;
+  color: var(--green, #34d399);
+}
+.local-progress {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-weak);
+}
+.engine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-2);
+}
+.engine-card.active {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+}
+.engine-card.unavailable {
+  opacity: 0.72;
+}
+.engine-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.engine-desc {
+  font-size: 11px;
+  color: var(--text-weak);
+  line-height: 1.45;
+}
+.engine-state {
+  font-size: 11px;
+}
+.engine-state.on {
+  color: var(--green, #34d399);
+}
+.engine-state.off {
+  color: #fbbf24;
+}
+.engine-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-weak);
+  line-height: 1.55;
+}
+.engine-warn {
+  margin: 0;
+  font-size: 12px;
+  color: #fbbf24;
+}
+.engine-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.engine-lang {
+  min-width: 150px;
+}
+.translate-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+.section-sub h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+</style>
