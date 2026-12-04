@@ -127,6 +127,7 @@ class CastService:
         self.settings = settings
         self.client = client
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._route_context: dict[tuple[str, int, int], tuple[int, bool, str]] = {}
         self._lock = asyncio.Lock()
         self._root_dir = Path(root) if root else Path(settings.cache_dir) / "cast"
 
@@ -196,10 +197,14 @@ class CastService:
             qualities = [dict(item) for item in data["qualities"]]
             audios = [dict(item) for item in data.get("audios") or []]
             for item in qualities:
-                item.setdefault("mode", "direct")
+                item["qn"] = int(item.get("qn") or item.get("id") or 0)
+                item.setdefault("mode", "direct" if data.get("isPreview") else "remux")
                 item.setdefault("preview", bool(data.get("isPreview")))
+            for item in audios:
+                item["baseUrl"] = item.get("baseUrl") or item.get("rawUrl") or item.get("url") or ""
             return {
                 "qualities": qualities,
+                "audios": audios,
                 "loggedIn": bool(data.get("isLogin", getattr(self.client, "logged_in", False))),
                 "audioId": int((audios[0] if audios else {}).get("id") or 0),
                 "preview": bool(data.get("isPreview")),
@@ -272,21 +277,34 @@ class CastService:
             if "unexpected keyword" not in str(exc):
                 raise
             data = await self._playurl(bvid, cid)
-        qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
-        chosen = choose_quality(qualities, qn)
-        audios = (data.get("dash") or {}).get("audio") or []
-        if not audios:
-            raise CastError("没有可用的音轨")
-        audio = max(audios, key=lambda a: int(a.get("id") or 0))
-        dash = data.get("dash") or {}
-        duration = int(dash.get("duration") or 0) or int(data.get("timelength") or 0) // 1000
+        if data.get("qualities"):
+            qualities = [dict(item) for item in data["qualities"]]
+            for item in qualities:
+                item["qn"] = int(item.get("qn") or item.get("id") or 0)
+            chosen = choose_quality(qualities, qn)
+            audios = [dict(item) for item in data.get("audios") or []]
+            if not audios:
+                raise CastError("没有可用的音轨")
+            audio = max(audios, key=lambda a: int(a.get("bandwidth") or a.get("id") or 0))
+            video_url = str(chosen.get("rawUrl") or chosen.get("url") or "")
+            audio_url = str(audio.get("rawUrl") or audio.get("baseUrl") or audio.get("url") or "")
+            duration = int(data.get("duration") or 0)
+        else:
+            qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
+            chosen = choose_quality(qualities, qn)
+            audios = (data.get("dash") or {}).get("audio") or []
+            if not audios:
+                raise CastError("没有可用的音轨")
+            audio = max(audios, key=lambda a: int(a.get("id") or 0))
+            dash = data.get("dash") or {}
+            duration = int(dash.get("duration") or 0) or int(data.get("timelength") or 0) // 1000
+            video_url = chosen["url"]
+            audio_url = str(audio.get("baseUrl") or audio.get("base_url") or "")
         workdir = self._root / key
         if workdir.exists():
             shutil.rmtree(workdir, ignore_errors=True)
         workdir.mkdir(parents=True, exist_ok=True)
         headers = f"Referer: https://www.bilibili.com/\r\nUser-Agent: {self.settings.user_agent}\r\nOrigin: https://www.bilibili.com\r\n"
-        video_url = chosen["url"]
-        audio_url = str(audio.get("baseUrl") or audio.get("base_url") or "")
         out = workdir / "index.m3u8"
         cmd = [
             self.settings.ffmpeg_bin,
