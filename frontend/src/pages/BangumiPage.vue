@@ -152,7 +152,7 @@ watch(() => [route.params.seasonId, route.query.ep], () => load())
       v-if="downloadOpen && playDetail && currentEp && currentEp.cid"
       :detail="playDetail"
       :cid="currentEp.cid"
-      :ep="currentEp.epId"
+      :ep-id="currentEp.epId"
       bangumi
       @close="downloadOpen = false"
     />

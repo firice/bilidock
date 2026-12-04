@@ -176,6 +176,7 @@ async function load() {
       cid: props.cid,
       qn: state.qn,
       page: props.page,
+      epId: props.epId,
       bangumi: props.bangumi
     })
     state.formats = data
@@ -202,6 +203,7 @@ async function start() {
       type: state.type,
       title: props.detail.title || '',
       page: props.page,
+      epId: props.epId,
       bangumi: props.bangumi,
       ep: props.ep,
       ...(state.type === 'subtitle' || state.type === 'danmaku'
