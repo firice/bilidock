@@ -95,6 +95,9 @@ def test_compose_exposes_the_host_port():
     assert service["image"]
     assert service["volumes"] == ["./data:/data"]
     assert service["healthcheck"]["test"][-1].endswith("/api/health")
+    assert service["environment"]["BILIDOCK_XFYUN_APP_ID"] == "${BILIDOCK_XFYUN_APP_ID:-100IME}"
+    assert service["environment"]["BILIDOCK_XFYUN_API_KEY"].startswith("${BILIDOCK_XFYUN_API_KEY:-")
+    assert service["environment"]["BILIDOCK_XFYUN_API_SECRET"].startswith("${BILIDOCK_XFYUN_API_SECRET:-")
 
 
 def test_compose_build_override_only_changes_image_and_build():
