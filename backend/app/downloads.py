@@ -110,7 +110,8 @@ class Downloads:
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         if not play.get("dash"):
             durl = (play.get("durl") or [{}])[0]
-            return {"rawUrl": durl.get("rawUrl"), "url": durl.get("url"), "id": qn}, None
+            quality = int(durl.get("quality") or play.get("quality") or qn)
+            return {"rawUrl": durl.get("rawUrl"), "url": durl.get("url"), "id": quality}, None
         videos = play.get("qualities") or []
         if not videos:
             raise RuntimeError("没有可用的视频流")

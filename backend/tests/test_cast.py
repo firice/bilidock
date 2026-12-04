@@ -76,6 +76,18 @@ def test_build_qualities_ignores_junk_tracks():
     assert [q["qn"] for q in qualities] == [64]
 
 
+def test_cast_quality_falls_back_to_nearest_lower_quality():
+    dash = {
+        "video": [
+            {"id": 80, "codecs": "avc1", "height": 1080, "baseUrl": "https://cdn/80"},
+            {"id": 64, "codecs": "avc1", "height": 720, "baseUrl": "https://cdn/64"},
+        ]
+    }
+    qualities = cast_mod.build_qualities(dash)
+    chosen = cast_mod.choose_quality(qualities, 74)
+    assert chosen["qn"] == 64
+
+
 def test_session_key_roundtrip():
     key = cast_mod.session_key("BV1xx411c7mD", 123, 80)
     assert key == "BV1xx411c7mD.123.80"

@@ -103,6 +103,11 @@ def build_qualities(dash: dict[str, Any], support_formats: list[dict[str, Any]] 
     return qualities
 
 
+def choose_quality(qualities: list[dict[str, Any]], qn: int) -> dict[str, Any]:
+    chosen = next((q for q in qualities if q["qn"] == qn), None)
+    return chosen or next((q for q in qualities if q["qn"] <= qn), qualities[-1])
+
+
 def rewrite_playlist(text: str, sig: str) -> str:
 
     lines = []
@@ -211,7 +216,7 @@ class CastService:
     async def _spawn(self, bvid: str, cid: int, qn: int, key: str) -> dict[str, Any]:
         data = await self._playurl(bvid, cid)
         qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
-        chosen = next((q for q in qualities if q["qn"] == qn), None) or qualities[0]
+        chosen = choose_quality(qualities, qn)
         audios = (data.get("dash") or {}).get("audio") or []
         if not audios:
             raise CastError("没有可用的音轨")

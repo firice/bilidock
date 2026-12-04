@@ -527,10 +527,14 @@ async def get_progressive(
                 },
                 what="番剧播放地址",
             )
-            video_info = (payload.get("result") or {}).get("video_info") or {}
+            result = payload.get("result") or {}
+            video_info = result.get("video_info") or {}
             durl = video_info.get("durl") or []
+            preview = bool(parse_int(video_info.get("is_preview")) or result.get("is_preview"))
+            if not preview:
+                preview = str((result.get("play_check") or {}).get("play_detail") or "").upper() == "PLAY_PREVIEW"
             if durl:
-                return _progressive_entry(durl[0], video_info, settings, client, source="pgc", is_preview=True)
+                return _progressive_entry(durl[0], video_info, settings, client, source="pgc", is_preview=preview)
             errors.append(UpstreamError("该番剧暂无可直链播放的 mp4（可能需要大会员）", code=-10403))
         except BiliError as exc:
             errors.append(exc)
@@ -678,7 +682,7 @@ async def _playurl_pgc(
                 settings,
                 client,
                 accept=accept,
-                is_preview=True,
+                is_preview=preview,
                 duration=duration,
                 quality=video_info.get("quality"),
                 fmt=video_info.get("format") or "",

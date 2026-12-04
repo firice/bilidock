@@ -119,7 +119,7 @@ async def test_get_progressive_falls_back_to_pgc(settings: Settings):
     )
     stream = await video_service.get_progressive(client, settings, "BV1Fx14zgEPn", 43965743808)
     assert stream["source"] == "pgc"
-    assert stream["isPreview"] is True
+    assert stream["isPreview"] is False
     assert stream["url"].startswith("/media?u=")
 
 

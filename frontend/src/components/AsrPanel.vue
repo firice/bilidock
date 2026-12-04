@@ -28,6 +28,15 @@ const form = reactive({
 
 const job = ref(null)
 const starting = ref(false)
+
+function jobStorageKey() {
+  return `bilidock:asr:${props.bvid}:${props.cid}`
+}
+
+function rememberJob(id) {
+  if (!id || typeof window === 'undefined') return
+  try { window.localStorage.setItem(jobStorageKey(), id) } catch {}
+}
 const error = ref('')
 const filter = ref('')
 const activeFormat = ref('srt')
@@ -158,6 +167,7 @@ function poll(jobId) {
     if (stopped) return
     try {
       const data = await api.asrJob(jobId)
+      rememberJob(data.id)
       job.value = data
       if (['done', 'error', 'cancelled'].includes(data.status)) return
     } catch (err) {
@@ -212,6 +222,7 @@ async function start() {
       skipSilence: form.skipSilence
     })
     job.value = created
+    rememberJob(created.id)
     upsertAsrJob(created)
     connect(created.id)
     if (form.model) store.prefs.asrModel = form.model
@@ -282,10 +293,16 @@ watch(
 
 watch(
   () => [props.bvid, props.cid],
-  () => {
+  (next, prev) => {
+    if (job.value && prev && next[0] === prev[0]) return
     closeSource()
     job.value = null
     error.value = ''
+    if (next[0]) {
+      let id = ''
+      try { id = window.localStorage.getItem(jobStorageKey()) || '' } catch {}
+      if (id) { refresh(id); connect(id) }
+    }
   }
 )
 

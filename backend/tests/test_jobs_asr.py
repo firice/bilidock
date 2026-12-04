@@ -162,6 +162,12 @@ class TestDownloadHelpers:
         assert video["rawUrl"] == "https://cdn/x.mp4"
         assert audio is None
 
+    def test_pick_streams_preserves_actual_durl_quality(self, downloads):
+        play = {"dash": False, "durl": [{"rawUrl": "https://cdn/x.mp4", "url": "/media?u=x", "quality": 32}]}
+        video, audio = downloads._pick_streams(play, 120, None)
+        assert video["id"] == 32
+        assert audio is None
+
     def test_pick_streams_errors_without_video(self, downloads):
         with pytest.raises(RuntimeError):
             downloads._pick_streams({"dash": True, "qualities": []}, 80, None)

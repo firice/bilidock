@@ -338,6 +338,19 @@ async def test_playurl_bangumi_flag_goes_straight_to_pgc(settings):
     assert play["source"] == "pgc"
 
 
+async def test_playurl_pgc_durl_respects_full_playback_flag(settings):
+    payload = pgc_preview_payload()
+    payload["result"]["play_check"] = {"play_detail": "PLAY_WHOLE"}
+    payload["result"]["video_info"]["is_preview"] = 0
+    client = StubClient().on(video_service.PGC_PLAYURL_URL, None, payload)
+
+    play = await video_service.get_playurl(client, settings, BANGUMI_BV, 126679498, bangumi=True)
+
+    assert play["dash"] is False
+    assert play["isPreview"] is False
+    assert play["source"] == "pgc"
+
+
 async def test_playurl_paid_content_reports_membership_not_missing(settings):
     client = (
         StubClient()

@@ -6,6 +6,7 @@ import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorCard from '../components/ErrorCard.vue'
 import Player from '../components/Player.vue'
+import DownloadDialog from '../components/DownloadDialog.vue'
 import { api, isAborted } from '../api'
 import { formatCount, formatDuration } from '../utils/format'
 
@@ -16,6 +17,7 @@ const data = ref(null)
 const loading = ref(true)
 const error = ref('')
 const currentEpId = ref(0)
+const downloadOpen = ref(false)
 
 const seasonParam = computed(() => String(route.params.seasonId || ''))
 const isEpRoute = computed(() => seasonParam.value.startsWith('ep:'))
@@ -101,6 +103,9 @@ watch(() => [route.params.seasonId, route.query.ep], () => load())
               <span v-if="data.stat && data.stat.view">播放 {{ formatCount(data.stat.view) }}</span>
               <span v-if="(data.styles || []).length">{{ (data.styles || []).join(' / ') }}</span>
             </div>
+            <button v-if="currentEp && currentEp.cid" class="btn btn-sm" type="button" @click="downloadOpen = true">
+              <AppIcon name="download" :size="15" />下载本集
+            </button>
           </div>
 
           <section v-if="episodes.length" class="episodes card card-pad">
@@ -141,6 +146,14 @@ watch(() => [route.params.seasonId, route.query.ep], () => load())
         </aside>
       </div>
     </template>
+
+    <DownloadDialog
+      v-if="downloadOpen && playDetail && currentEp && currentEp.cid"
+      :detail="playDetail"
+      :cid="currentEp.cid"
+      bangumi
+      @close="downloadOpen = false"
+    />
   </div>
 </template>
 

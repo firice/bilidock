@@ -20,7 +20,7 @@ const state = reactive({
   formats: null,
   qn: Number(store.prefs.quality) || 80,
   audioQn: Number(store.prefs.audioQuality) || 0,
-  type: 'video',
+  type: 'merged',
   textFormat: 'srt',
   lang: ''
 })
