@@ -18,6 +18,7 @@ from ..bili import playlist as playlist_service
 from ..bili import video as video_service
 from ..config import Settings
 from ..jobs import error_summary
+from ..media_token import is_allowed
 from ..store import Store
 
 router = APIRouter(prefix="/api/asr", tags=["asr"])
@@ -47,6 +48,8 @@ FORMAT_MEDIA = {
 
 
 class AsrJobPayload(BaseModel):
+    source: str = "bilibili"
+    url: str = ""
     bvid: str = ""
     cid: int = 0
     aid: int = 0
@@ -173,7 +176,13 @@ async def create_job(request: Request, payload: AsrJobPayload):
     settings = _settings(request)
     if settings.asr_provider == "none":
         raise HTTPException(status_code=400, detail={"code": "asr_disabled", "message": "ASR 未启用"})
-    if not payload.bvid or not payload.cid:
+    source = (payload.source or "bilibili").strip().lower()
+    if source not in ("bilibili", "url"):
+        raise HTTPException(status_code=400, detail={"code": "bad_source", "message": "source 只能是 bilibili 或 url"})
+    if source == "url":
+        if not payload.url or not is_allowed(payload.url):
+            raise HTTPException(status_code=400, detail={"code": "bad_url", "message": "不支持的音频地址"})
+    elif not payload.bvid or not payload.cid:
         raise HTTPException(status_code=400, detail={"code": "missing_args", "message": "缺少 bvid / cid"})
     job = request.app.state.asr.start(payload.model_dump())
     return _trim(job)

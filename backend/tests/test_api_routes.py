@@ -225,3 +225,36 @@ async def test_login_and_logout_flow(api: httpx.AsyncClient, fake_bili):
 async def test_subtitle_export_requires_valid_format(api: httpx.AsyncClient):
     response = await api.get("/api/video/BV1xx411c7mD/subtitle/zh.exe", params={"cid": 1, "aid": 1})
     assert response.status_code in (400, 404, 422)
+
+
+async def test_stream_and_audio_pass_bangumi_episode_id(api, monkeypatch):
+    from app.bili import video as video_service
+
+    calls = []
+
+    async def fake_get_playurl(*args, **kwargs):
+        calls.append(kwargs)
+        return {
+            "dash": True,
+            "qualities": [{"id": 80, "url": "https://cdn/video.m4s", "bandwidth": 1}],
+            "audios": [{"id": 30280, "url": "https://cdn/audio.m4s", "bandwidth": 2}],
+        }
+
+    monkeypatch.setattr(video_service, "get_playurl", fake_get_playurl)
+    response = await api.get(
+        "/api/video/BV1xx411c7mD/stream",
+        params={"cid": 1, "type": "audio", "bangumi": "true", "ep_id": 267852},
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    assert calls[0]["bangumi"] is True
+    assert calls[0]["ep_id"] == 267852
+
+    calls.clear()
+    response = await api.get(
+        "/api/video/BV1xx411c7mD/audio",
+        params={"cid": 1, "bangumi": "true", "ep_id": 267852},
+    )
+    assert response.status_code == 200
+    assert calls[0]["bangumi"] is True
+    assert calls[0]["ep_id"] == 267852

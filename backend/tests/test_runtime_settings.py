@@ -301,3 +301,18 @@ async def test_create_job_uses_saved_provider(api: httpx.AsyncClient, app):
     assert created.status_code == 200
     assert created.json()["id"] == "job-1"
     assert stub.payloads and stub.payloads[-1]["cid"] == 7
+
+
+async def test_create_url_job_validates_source(api: httpx.AsyncClient, app):
+    stub = _StubAsr()
+    app.state.asr = stub
+    await api.post("/api/settings/asr", json={"provider": "xfyun"})
+    accepted = await api.post(
+        "/api/asr/jobs",
+        json={"source": "url", "url": "https://cn-hn-cc-01-01.bilivideo.com/audio.m4s", "title": "url"},
+    )
+    assert accepted.status_code == 200
+    assert stub.payloads[-1]["source"] == "url"
+    rejected = await api.post("/api/asr/jobs", json={"source": "url", "url": "http://127.0.0.1:8000/audio.mp3"})
+    assert rejected.status_code == 400
+    assert rejected.json()["error"]["code"] == "bad_url"

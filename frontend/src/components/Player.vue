@@ -58,6 +58,7 @@ let pendingSeek = resumeTime
 let lastSaved = 0
 let unmounted = false
 let cancelled = false
+let loadGeneration = 0
 
 const prefs = computed(() => store.prefs)
 const qualities = computed(() => (play.value && play.value.qualities) || [])
@@ -599,13 +600,14 @@ function pickStreams() {
 }
 
 async function load() {
+  const generation = ++loadGeneration
   loading.value = true
   error.value = ''
   cancelled = false
   try {
     const qn = Number(prefs.value.quality) || 120
     const data = await api.playurl(bvid(), { cid: props.cid, qn, epId: props.epId, bangumi: props.bangumi })
-    if (cancelled) return
+    if (cancelled || generation !== loadGeneration) return
     play.value = data
     pickStreams()
     loading.value = false
@@ -615,14 +617,14 @@ async function load() {
     loadSponsor()
     loadSilence()
   } catch (err) {
-    if (isAborted(err)) return
+    if (isAborted(err) || generation !== loadGeneration) return
     if (err && err.code === 'no_dash') {
       await fallbackCompat('该视频没有 DASH 流')
       return
     }
     handleFatal(err)
   } finally {
-    loading.value = false
+    if (generation === loadGeneration) loading.value = false
   }
 }
 
@@ -854,7 +856,7 @@ onBeforeUnmount(() => {
 })
 
 watch(
-  () => [props.cid, props.bangumi],
+  () => [props.detail && props.detail.bvid, props.cid, props.epId, props.bangumi],
   () => {
     if (unmounted) return
     clearAutoNext()

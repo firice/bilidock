@@ -87,8 +87,8 @@ class Settings(BaseSettings):
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
 
-    cors_origins: str = "*"
-    trust_proxy_headers: bool = True
+    cors_origins: str = ""
+    trust_proxy_headers: bool = False
 
     @field_validator("data_dir", mode="before")
     @classmethod

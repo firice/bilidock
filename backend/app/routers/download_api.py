@@ -205,6 +205,9 @@ async def create_batch(request: Request, payload: BatchPayload):
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(request: Request, job_id: str):
+    job = request.app.state.store.get_job(job_id)
+    if not job or job.get("kind") != "download":
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
     return {"ok": request.app.state.jobs.cancel(job_id)}
 
 
@@ -240,7 +243,7 @@ async def get_file(request: Request, job_id: str):
 async def delete_job(request: Request, job_id: str):
     store = request.app.state.store
     job = store.get_job(job_id)
-    if not job:
+    if not job or job.get("kind") != "download":
         raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
     request.app.state.jobs.cancel(job_id)
     result = job.get("result") or {}

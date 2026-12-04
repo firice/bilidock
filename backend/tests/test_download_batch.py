@@ -119,3 +119,12 @@ async def test_batch_download_empty_playlist_returns_400(api: httpx.AsyncClient,
     monkeypatch.setattr(playlist_service, "get_season", empty)
     res = await api.post("/api/download/batch", json={"kind": "season", "id": 1, "mid": 2})
     assert res.status_code == 400
+
+
+async def test_download_job_endpoints_reject_asr_job(api: httpx.AsyncClient, app):
+    app.state.store.create_job({"id": "asr-job", "kind": "asr", "status": "queued", "payload": {}})
+    cancel = await api.post("/api/download/jobs/asr-job/cancel")
+    remove = await api.delete("/api/download/jobs/asr-job")
+    assert cancel.status_code == 404
+    assert remove.status_code == 404
+    assert app.state.store.get_job("asr-job") is not None

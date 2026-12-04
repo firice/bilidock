@@ -120,3 +120,19 @@ def test_compose_gpu_override_only_adds_gpu_settings():
     }
     device = override["deploy"]["resources"]["reservations"]["devices"][0]
     assert device == {"driver": "nvidia", "count": 1, "capabilities": ["gpu"]}
+
+
+def test_dockerfile_does_not_trust_unrestricted_forwarded_headers():
+    text = (ROOT / "Dockerfile").read_text()
+    assert "--forwarded-allow-ips" not in text
+    assert "--proxy-headers" not in text
+
+
+def test_default_cross_origin_policy_is_restricted():
+    from app.config import Settings
+
+    settings = Settings(data_dir=ROOT / ".test-data")
+    assert settings.cors_origins == ""
+    assert settings.trust_proxy_headers is False
+    main = (ROOT / "backend" / "app" / "main.py").read_text()
+    assert 'allow_origins=origins or ["*"]' not in main

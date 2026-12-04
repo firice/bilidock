@@ -315,11 +315,14 @@ async def video_stream(
     audioQn: int | None = None,
     bangumi: bool = False,
     page: int = Query(1, ge=1),
+    ep_id: int = Query(0, ge=0),
 ):
 
     bvid = video_service.parse_bvid(bvid)
     cid = await _resolve_cid(request, bvid, cid, page)
-    play = await video_service.get_playurl(_bili(request), _settings(request), bvid, cid, qn=qn, bangumi=bangumi)
+    play = await video_service.get_playurl(
+        _bili(request), _settings(request), bvid, cid, qn=qn, bangumi=bangumi, ep_id=ep_id
+    )
     target = ""
     kind = type
     if type == "audio":
@@ -360,11 +363,12 @@ async def video_audio(
     audioQn: int | None = None,
     bangumi: bool = False,
     page: int = Query(1, ge=1),
+    ep_id: int = Query(0, ge=0),
 ):
 
     bvid = video_service.parse_bvid(bvid)
     cid = await _resolve_cid(request, bvid, cid, page)
-    play = await video_service.get_playurl(_bili(request), _settings(request), bvid, cid, bangumi=bangumi)
+    play = await video_service.get_playurl(_bili(request), _settings(request), bvid, cid, bangumi=bangumi, ep_id=ep_id)
     stream = _pick_audio(play, audioQn)
     if not stream:
         raise HTTPException(status_code=404, detail={"code": "no_audio", "message": "没有可用的音频流"})
@@ -574,10 +578,11 @@ async def video_mpd(
     qn: int | None = None,
     audio: int | None = None,
     bangumi: bool = False,
+    ep_id: int = Query(0, ge=0),
 ):
     bvid = video_service.parse_bvid(bvid)
     settings = _settings(request)
-    play = await video_service.get_playurl(_bili(request), settings, bvid, cid, qn=qn, bangumi=bangumi)
+    play = await video_service.get_playurl(_bili(request), settings, bvid, cid, qn=qn, bangumi=bangumi, ep_id=ep_id)
     if not play.get("dash"):
         raise HTTPException(
             status_code=409, detail={"code": "no_dash", "message": "该视频没有 DASH 流，请使用兼容模式"}

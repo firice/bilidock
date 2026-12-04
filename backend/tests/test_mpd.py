@@ -78,3 +78,18 @@ async def test_mpd_unknown_qn_falls_back_to_best(api, stub_playurl):
     response = await api.get(f"/api/video/{BV}/mpd", params={"cid": 1, "qn": 999})
     assert response.status_code == 200
     assert 'height="1080"' in response.text
+
+
+async def test_mpd_passes_bangumi_episode_id(api, monkeypatch):
+    calls = []
+
+    async def fake_get_playurl(*args, **kwargs):
+        calls.append(kwargs)
+        return fake_play()
+
+    monkeypatch.setattr(video_service, "get_playurl", fake_get_playurl)
+    response = await api.get(f"/api/video/{BV}/mpd", params={"cid": 1, "bangumi": "true", "ep_id": 267852})
+
+    assert response.status_code == 200
+    assert calls[0]["bangumi"] is True
+    assert calls[0]["ep_id"] == 267852
