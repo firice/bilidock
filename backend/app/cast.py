@@ -192,6 +192,21 @@ class CastService:
                 "preview": True,
                 "note": "当前账号只能获取会员预览片段；登录有权限的账号后可获得完整集。",
             }
+        if data.get("qualities"):
+            qualities = [dict(item) for item in data["qualities"]]
+            audios = [dict(item) for item in data.get("audios") or []]
+            for item in qualities:
+                item.setdefault("mode", "direct")
+                item.setdefault("preview", bool(data.get("isPreview")))
+            return {
+                "qualities": qualities,
+                "loggedIn": bool(data.get("isLogin", getattr(self.client, "logged_in", False))),
+                "audioId": int((audios[0] if audios else {}).get("id") or 0),
+                "preview": bool(data.get("isPreview")),
+                "note": "当前账号只能获取会员预览片段；登录有权限的账号后可获得完整集。"
+                if data.get("isPreview")
+                else "来自当前账号权限的番剧完整播放流。",
+            }
         qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
         if not qualities:
             raise CastError("没有可用的清晰度")
