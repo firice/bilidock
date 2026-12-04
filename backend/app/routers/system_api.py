@@ -90,6 +90,8 @@ class HistoryPayload(BaseModel):
     bvid: str
     cid: int = 0
     page: int = 1
+    ep: str | None = None
+    bangumi: bool = False
     title: str = ""
     cover: str | None = None
     owner_name: str | None = None
@@ -100,10 +102,36 @@ class HistoryPayload(BaseModel):
 
 class FavoritePayload(BaseModel):
     bvid: str
+    cid: int = 0
+    ep: str | None = None
+    bangumi: bool = False
     title: str = ""
     cover: str | None = None
     duration: int = 0
     owner: dict[str, Any] | None = None
+
+
+class PlaylistPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    is_default: bool = False
+
+
+class PlaylistUpdatePayload(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    is_default: bool | None = None
+
+
+class PlaylistItemPayload(BaseModel):
+    bvid: str
+    cid: int = 0
+    ep: str | None = None
+    bangumi: bool = False
+    title: str = ""
+    cover: str | None = None
+    owner_name: str | None = None
+    owner_mid: int | None = None
+    duration: int = 0
+    meta: dict[str, Any] = {}
 
 
 def _parse_cookie_string(text: str) -> dict[str, str]:
@@ -313,7 +341,7 @@ async def add_favorite(request: Request, payload: FavoritePayload):
             "cover": payload.cover,
             "owner_name": owner.get("name"),
             "duration": payload.duration,
-            "meta": {"owner": owner},
+            "meta": {"owner": owner, "cid": payload.cid, "ep": payload.ep, "bangumi": payload.bangumi},
         }
     )
     return {"ok": True, "isFavorite": True}
@@ -424,6 +452,68 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+@router.get("/playlists")
+async def playlists(request: Request):
+    return {"items": _store(request).list_playlists()}
+
+
+@router.post("/playlists")
+async def create_playlist(request: Request, payload: PlaylistPayload):
+    try:
+        return _store(request).create_playlist(payload.name, payload.is_default)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"code": "invalid_playlist", "message": str(exc)}) from exc
+    except Exception as exc:
+        if "UNIQUE" in str(exc).upper():
+            raise HTTPException(
+                status_code=409, detail={"code": "playlist_exists", "message": "列表名称已存在"}
+            ) from exc
+        raise
+
+
+@router.get("/playlists/{playlist_id}")
+async def playlist(request: Request, playlist_id: int):
+    item = _store(request).get_playlist(playlist_id)
+    if not item:
+        raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"})
+    return item
+
+
+@router.patch("/playlists/{playlist_id}")
+async def update_playlist(request: Request, playlist_id: int, payload: PlaylistUpdatePayload):
+    try:
+        item = _store(request).update_playlist(playlist_id, payload.name, payload.is_default)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"code": "invalid_playlist", "message": str(exc)}) from exc
+    if not item:
+        raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"})
+    return item
+
+
+@router.delete("/playlists/{playlist_id}")
+async def delete_playlist(request: Request, playlist_id: int):
+    if not _store(request).delete_playlist(playlist_id):
+        raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"})
+    return {"ok": True}
+
+
+@router.post("/playlists/{playlist_id}/items")
+async def add_playlist_item(request: Request, playlist_id: int, payload: PlaylistItemPayload):
+    try:
+        return _store(request).add_playlist_item(playlist_id, payload.model_dump())
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"}) from exc
+
+
+@router.delete("/playlists/{playlist_id}/items/{bvid}")
+async def remove_playlist_item(
+    request: Request, playlist_id: int, bvid: str, cid: int = Query(0, ge=0), ep: str | None = None
+):
+    if not _store(request).remove_playlist_item(playlist_id, bvid, cid, ep):
+        raise HTTPException(status_code=404, detail={"code": "playlist_item_not_found", "message": "条目不存在"})
+    return {"ok": True}
 
 
 @router.get("/agent/manifest")

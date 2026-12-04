@@ -13,6 +13,28 @@ async def test_bili_routes_reject_invalid_playlist_and_empty_search(api: httpx.A
     assert search.status_code == 422
 
 
+async def test_playlists_create_default_roundtrip(api: httpx.AsyncClient):
+    listed = await api.get("/api/playlists")
+    assert listed.status_code == 200
+    assert listed.json()["items"]
+    created = await api.post("/api/playlists", json={"name": "通勤音乐", "is_default": False})
+    assert created.status_code == 200
+    playlist = created.json()
+    assert playlist["name"] == "通勤音乐"
+    item = await api.post(
+        f"/api/playlists/{playlist['id']}/items",
+        json={"bvid": "BV1test", "cid": 11, "title": "音轨", "meta": {"source": "queue"}},
+    )
+    assert item.status_code == 200
+    detail = await api.get(f"/api/playlists/{playlist['id']}")
+    assert detail.json()["items"][0]["cid"] == 11
+    assert detail.json()["items"][0]["meta"]["source"] == "queue"
+    removed = await api.delete(f"/api/playlists/{playlist['id']}/items/BV1test", params={"cid": 11})
+    assert removed.status_code == 200
+    deleted = await api.delete(f"/api/playlists/{playlist['id']}")
+    assert deleted.status_code == 200
+
+
 async def test_health_reports_capabilities(api: httpx.AsyncClient):
     response = await api.get("/api/health")
     assert response.status_code == 200
@@ -87,6 +109,9 @@ async def test_favorites_roundtrip(api: httpx.AsyncClient):
         "title": "收藏的视频",
         "cover": "/img?u=abc",
         "duration": 120,
+        "cid": 99,
+        "ep": "ep123",
+        "bangumi": True,
         "owner": {"mid": 7, "name": "UP"},
     }
     added = await api.post("/api/favorites", json=body)
@@ -95,6 +120,9 @@ async def test_favorites_roundtrip(api: httpx.AsyncClient):
     items = (await api.get("/api/favorites")).json()["items"]
     assert items[0]["bvid"] == "BV1xx411c7mD"
     assert items[0]["owner_name"] == "UP"
+    assert items[0]["meta"]["cid"] == 99
+    assert items[0]["meta"]["ep"] == "ep123"
+    assert items[0]["meta"]["bangumi"] is True
 
     removed = await api.delete("/api/favorites/BV1xx411c7mD")
     assert removed.json() == {"ok": True, "isFavorite": False}

@@ -32,7 +32,7 @@ const error = ref('')
 const settingsOpen = ref(false)
 const currentQn = ref(0)
 const currentAudio = ref(0)
-const audioOnly = ref(false)
+const audioOnly = ref(typeof window !== 'undefined' && window.localStorage.getItem('bilidock.playback-mode') === 'audio')
 const compat = ref({ active: false, progress: 0, message: '' })
 const danmakuCount = ref(0)
 const danmakuLoaded = ref(false)
@@ -47,6 +47,7 @@ const AUTO_NEXT_SECONDS = 5
 const autoNext = ref(null)
 const autoNextLeft = ref(0)
 let autoNextTimer = null
+let audioRefreshTimer = null
 
 let art = null
 let danmakuItems = []
@@ -89,6 +90,21 @@ function audioStream() {
   return list.find((item) => item.id === currentAudio.value) || list[0]
 }
 
+function audioStreamUrl() {
+  const stream = audioStream()
+  if (!stream) return ''
+  return api.streamUrl(bvid(), { cid: props.cid, type: 'audio', audioQn: stream.id, bangumi: props.bangumi })
+}
+
+function scheduleAudioRefresh() {
+  if (audioRefreshTimer) clearTimeout(audioRefreshTimer)
+  if (!audioOnly.value) return
+  audioRefreshTimer = setTimeout(() => {
+    audioRefreshTimer = null
+    applySource().catch(() => {})
+  }, 18 * 60 * 1000)
+}
+
 async function applySource({ resume = true } = {}) {
   if (!play.value) return
   directPlaying.value = false
@@ -98,8 +114,10 @@ async function applySource({ resume = true } = {}) {
   try {
     if (audioOnly.value) {
       const stream = audioStream()
-      if (!stream) throw new Error('该视频没有独立音轨，无法仅音频播放')
-      mount(stream.url, 'audio')
+      const url = audioStreamUrl()
+      if (!stream || !url) throw new Error('该视频没有独立音轨，无法仅音频播放')
+      mount(url, 'audio')
+      scheduleAudioRefresh()
     } else if (isDash.value) {
       mount(mpdUrl(), 'mpd')
     } else {
@@ -237,6 +255,7 @@ function mount(url, type) {
 }
 
 function destroyArt() {
+  if (audioRefreshTimer) { clearTimeout(audioRefreshTimer); audioRefreshTimer = null }
   if (!art) return
   art = null
   player.destroy()
@@ -286,6 +305,9 @@ function bindEvents() {
   })
   art.on('dash-error', () => {
     if (!compat.value.active && !audioOnly.value) fallbackCompat('DASH 播放失败')
+  })
+  art.on('video:error', () => {
+    if (audioOnly.value && !cancelled) applySource().catch(() => {})
   })
 }
 
@@ -362,6 +384,10 @@ function playAutoNext() {
   clearAutoNext()
   if (!target || !target.bvid) return
   setCurrent(target.bvid)
+  if (target.bvid === bvid()) {
+    applySource({ resume: false }).catch(() => {})
+    return
+  }
   router.push({ name: 'video', params: { bvid: target.bvid } })
 }
 
@@ -665,6 +691,7 @@ async function switchAudio(id) {
 
 async function toggleAudioOnly(value) {
   audioOnly.value = value
+  try { window.localStorage.setItem('bilidock.playback-mode', value ? 'audio' : 'video') } catch {}
   settingsOpen.value = false
   await applySource()
 }

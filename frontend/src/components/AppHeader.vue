@@ -20,7 +20,8 @@ const navItems = [
   { label: '历史', icon: 'history', to: { name: 'history' } },
   { label: '新番', icon: 'clock', to: { name: 'timeline' } },
   { label: 'AI 转写', icon: 'sparkles', to: { name: 'asr' } },
-  { label: '下载', icon: 'download', to: { name: 'downloads' } }
+  { label: '下载', icon: 'download', to: { name: 'downloads' } },
+  { label: '播放列表', icon: 'playlist', to: { name: 'playlist-queue' } }
 ]
 
 const keyword = ref('')

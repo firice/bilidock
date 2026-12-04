@@ -160,6 +160,8 @@ export const api = {
     get(`/api/video/${enc(bvid)}/formats`, { cid, qn, audio, page, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
   mpd: (bvid, { cid, qn, audio, bangumi = false }) =>
     `/api/video/${enc(bvid)}/mpd${buildQuery({ cid, qn, audio, bangumi: bangumi ? 1 : 0 })}`,
+  streamUrl: (bvid, { cid, type = 'audio', qn, audioQn, page = 1, bangumi = false } = {}) =>
+    `/api/video/${enc(bvid)}/stream${buildQuery({ cid, type, qn, audioQn, page, bangumi: bangumi ? 1 : 0 })}`,
   related: (bvid, options) => get(`/api/video/${enc(bvid)}/related`, null, { timeout: 20000, ...options }),
   danmaku: (bvid, cid, options) =>
     get(`/api/video/${enc(bvid)}/danmaku`, { cid }, { timeout: 20000, ...options }),
@@ -200,6 +202,13 @@ export const api = {
 
   castOptions: (bvid, { cid } = {}) =>
     get(`/api/video/${enc(bvid)}/cast/options`, { cid }, { timeout: 30000 }),
+  playlists: (options) => get('/api/playlists', null, { timeout: 15000, ...options }),
+  createPlaylist: (payload) => post('/api/playlists', payload),
+  playlistDetail: (id, options) => get(`/api/playlists/${enc(id)}`, null, { timeout: 15000, ...options }),
+  updatePlaylist: (id, payload) => request(`/api/playlists/${enc(id)}`, { method: 'PATCH', body: payload }),
+  deletePlaylist: (id) => del(`/api/playlists/${enc(id)}`),
+  addPlaylistItem: (id, item) => post(`/api/playlists/${enc(id)}/items`, item),
+  removePlaylistItem: (id, bvid, { cid = 0, ep = '' } = {}) => del(`/api/playlists/${enc(id)}/items/${enc(bvid)}`, { cid, ep }),
   live: (roomId, options) =>
     get(`/api/live/${enc(roomId)}`, options && options.qn ? { qn: options.qn } : null, {
       timeout: 20000,

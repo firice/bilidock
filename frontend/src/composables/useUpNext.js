@@ -10,6 +10,7 @@ export const upNext = reactive({
   queue: [],
   current: '',
   autoplay: true,
+  repeatMode: typeof window !== 'undefined' ? (window.localStorage.getItem('bilidock.repeat-mode') || 'all') : 'all',
   context: null
 })
 
@@ -66,6 +67,7 @@ if (saved) {
   upNext.queue = dedupe((Array.isArray(saved.queue) ? saved.queue : []).map(normalizeItem).filter(Boolean))
   upNext.current = upNext.queue.some((item) => item.bvid === saved.current) ? String(saved.current) : ''
   upNext.autoplay = saved.autoplay !== false
+  upNext.repeatMode = ['off', 'all', 'one'].includes(saved.repeatMode) ? saved.repeatMode : upNext.repeatMode
   upNext.context = normalizeContext(saved.context)
 }
 
@@ -79,6 +81,7 @@ function persist() {
         queue: upNext.queue,
         current: upNext.current,
         autoplay: upNext.autoplay,
+        repeatMode: upNext.repeatMode,
         context: upNext.context,
         updatedAt: Date.now()
       })
@@ -96,10 +99,11 @@ export function currentIndex() {
 }
 
 export function findNext() {
-  if (!upNext.queue.length) return null
+  if (!upNext.queue.length || upNext.repeatMode === 'off') return null
   const index = currentIndex()
-  if (index >= 0) return upNext.queue[index + 1] || null
-  return null
+  if (upNext.repeatMode === 'one' && index >= 0) return upNext.queue[index]
+  if (index >= 0) return upNext.queue[index + 1] || (upNext.repeatMode === 'all' ? upNext.queue[0] : null)
+  return upNext.queue[0]
 }
 
 export function setCurrent(bvid) {
@@ -183,6 +187,13 @@ export function clearQueue() {
 
 export function setAutoplay(value) {
   upNext.autoplay = Boolean(value)
+}
+
+export function setRepeatMode(value) {
+  const mode = ['off', 'all', 'one'].includes(value) ? value : 'all'
+  upNext.repeatMode = mode
+  try { localStorage.setItem('bilidock.repeat-mode', mode) } catch {}
+  upNext.autoplay = mode !== 'off'
 }
 
 export const KIND_LABELS = { season: '合集', series: '系列', fav: '收藏夹' }

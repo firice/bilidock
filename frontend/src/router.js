@@ -26,6 +26,12 @@ const routes = [
     meta: { title: 'UP 主空间' }
   },
   {
+    path: '/playlist/queue',
+    name: 'playlist-queue',
+    component: () => import('./pages/PlaylistQueuePage.vue'),
+    meta: { title: '播放列表' }
+  },
+  {
     path: '/playlist/:kind/:id',
     name: 'playlist',
     component: () => import('./pages/PlaylistPage.vue'),
