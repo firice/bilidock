@@ -288,8 +288,12 @@ function bindEvents() {
 
       }
     }
+    const target = pendingSeek
     pendingSeek = 0
     durationLabel.value = formatDuration(art.duration || props.detail.duration || 0)
+    if (target > 0) {
+      try { art.currentTime = Math.min(target, Math.max(0, (art.duration || target) - 0.4)) } catch {}
+    }
     if (props.autoplay) art.play().catch(() => {})
   })
   art.on('video:timeupdate', onTimeUpdate)
