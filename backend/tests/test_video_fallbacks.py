@@ -266,27 +266,17 @@ async def test_playurl_primary_success_keeps_old_behaviour(settings):
     assert play["qualities"][0]["url"].startswith("/media?u=")
 
 
-async def test_playurl_bangumi_vip_episode_falls_back_to_pgc_preview(settings):
+async def test_historical_bv_stays_on_ugc_path(settings):
     client = (
         StubClient()
         .on(video_service.PLAYURL_URL, None, NotFoundError("啥都木有"))
-        .on(video_service.VIEW_URL, None, {"code": 0, "data": bangumi_view_data()})
-        .on(video_service.PGC_PLAYURL_URL, None, pgc_preview_payload())
+        .on(video_service.VIEW_URL, None, {"code": 0, "data": view_data()})
+        .on(video_service.PLAYURL_LEGACY_URL, None, durl_payload())
     )
-
     play = await video_service.get_playurl(client, settings, BANGUMI_BV, 126679498)
-
-    assert client.urls() == [video_service.PLAYURL_URL, video_service.VIEW_URL, video_service.PGC_PLAYURL_URL]
-    assert play["bangumi"] is True
-    assert play["epId"] == 267852
-    assert play["isPreview"] is True
-    assert play["dash"] is False
-    assert len(play["durl"]) == 1
-    assert play["durl"][0]["url"].startswith("/media?u=")
-    assert play["duration"] == 1425
-    pgc_params = client.calls[-1]["params"]
-    assert pgc_params["ep_id"] == 267852
-    assert pgc_params["bvid"] == BANGUMI_BV
+    assert client.urls() == [video_service.PLAYURL_URL, video_service.VIEW_URL, video_service.PLAYURL_LEGACY_URL]
+    assert play["source"] == "ugc-lean"
+    assert play.get("bangumi") is not True
 
 
 async def test_playurl_risk_voucher_falls_back_to_lean_route(settings):
@@ -532,7 +522,9 @@ async def test_formats_reuses_durl_from_playurl_for_bangumi_preview(app, api):
     )
     app.state.bili = stub
 
-    response = await api.get(f"/api/video/{BANGUMI_BV}/formats", params={"cid": 126679498})
+    response = await api.get(
+        f"/api/video/{BANGUMI_BV}/formats", params={"cid": 126679498, "bangumi": 1, "ep_id": 267852}
+    )
 
     assert response.status_code == 200
     body = response.json()

@@ -10,6 +10,8 @@ const props = defineProps({
   bvid: { type: String, default: '' },
   cid: { type: Number, default: 0 },
   aid: { type: Number, default: 0 },
+  epId: { type: Number, default: 0 },
+  bangumi: { type: Boolean, default: false },
   title: { type: String, default: '' },
   duration: { type: Number, default: 0 },
   initialJobId: { type: String, default: '' }
@@ -210,6 +212,8 @@ async function start() {
     const created = await api.asrCreate({
       bvid: props.bvid,
       cid: props.cid,
+      epId: props.epId,
+      bangumi: props.bangumi,
       aid: props.aid || 0,
       title: props.title,
       duration: Math.round(props.duration || 0),

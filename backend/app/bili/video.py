@@ -738,12 +738,6 @@ async def get_playurl(
         view = await fetch_view(client, bvid)
     except BiliError as exc:
         errors.append(exc)
-    ep_id = bangumi_ep_id(view) if view else 0
-    if ep_id and not bangumi:
-        try:
-            return await _playurl_pgc(client, settings, bvid, cid, qn=qn, ep_id=ep_id)
-        except BiliError as exc:
-            errors.append(exc)
     try:
         return await _playurl_ugc(client, settings, bvid, cid, qn=qn, lean=True)
     except BiliError as exc:

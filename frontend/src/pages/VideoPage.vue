@@ -49,7 +49,7 @@ const cid = computed(() => (currentPage.value && currentPage.value.cid) || 0)
 const aid = computed(() => (detail.value && detail.value.aid) || 0)
 const favorited = computed(() => (detail.value ? isFavorite(detail.value.bvid) : false))
 const history = computed(() => (detail.value ? findHistory(detail.value.bvid, cid.value) : null))
-const isBangumi = computed(() => Boolean(detail.value && detail.value.bangumi))
+const isBangumi = computed(() => route.name === 'bangumi')
 const source = computed(() => (store.settings && store.settings.features) || {})
 
 const upNextIndex = computed(() => {
@@ -372,6 +372,8 @@ watch(() => [route.params.bvid, route.query.p], (next, prev) => {
             v-else-if="tab === 'asr' && detail"
             :bvid="detail.bvid"
             :cid="cid"
+            :ep-id="detail.epId"
+            :bangumi="isBangumi"
             :aid="aid"
             :title="detail.title"
             :duration="detail.duration"
