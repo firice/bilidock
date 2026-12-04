@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from .bili import sizes as size_probe
-from .media_token import sign
+from .media_token import proxied, sign
 
 PLAYURL_URL = "https://api.bilibili.com/x/player/playurl"
+PGC_PLAYURL_URL = "https://api.bilibili.com/pgc/player/web/v2/playurl"
 
 QUALITY_LABELS = {
     127: "8K 超高清",
@@ -141,10 +142,14 @@ class CastService:
             root = root / tag
         return CastService(self.settings, client or self.client, root=root)
 
-    async def _playurl(self, bvid: str, cid: int) -> dict[str, Any]:
+    async def _playurl(self, bvid: str, cid: int, ep_id: int = 0, bangumi: bool = False) -> dict[str, Any]:
+        endpoint = PGC_PLAYURL_URL if bangumi and ep_id else PLAYURL_URL
+        params = {"bvid": bvid, "cid": cid, "otype": "json", **TRY_LOOK_PARAMS}
+        if bangumi and ep_id:
+            params.update({"ep_id": ep_id, "fnval": 4048, "fnver": 0, "fourk": 1})
         payload = await self.client.get_json(
-            PLAYURL_URL,
-            params={"bvid": bvid, "cid": cid, "otype": "json", **TRY_LOOK_PARAMS},
+            endpoint,
+            params=params,
             wbi=False,
             referer="https://www.bilibili.com/",
             extra_headers={"User-Agent": self.settings.user_agent},
@@ -152,11 +157,39 @@ class CastService:
         )
         data = payload.get("data") or {}
         if not (data.get("dash") or {}).get("video"):
-            raise CastError("这个视频没有可投屏的 DASH 音视频轨（可能是番剧或版权限制）")
+            durl = data.get("durl") or []
+            if durl and (durl[0] or {}).get("url"):
+                return {"durl": durl, "isPreview": bool(data.get("isPreview")), "preview": True}
+            raise CastError("这个视频没有可投屏的音视频流")
         return data
 
-    async def options(self, bvid: str, cid: int) -> dict[str, Any]:
-        data = await self._playurl(bvid, cid)
+    async def options(self, bvid: str, cid: int, ep_id: int = 0, bangumi: bool = False) -> dict[str, Any]:
+        data = await self._playurl(bvid, cid, ep_id=ep_id, bangumi=bangumi)
+        if data.get("durl"):
+            item = data["durl"][0] or {}
+            raw = str(item.get("url") or "")
+            quality = int(item.get("quality") or 0)
+            return {
+                "qualities": [
+                    {
+                        "qn": quality,
+                        "label": (QUALITY_LABELS.get(quality) or f"{quality}P") + " 会员预览",
+                        "height": quality,
+                        "width": 0,
+                        "codec": "",
+                        "bandwidth": int(item.get("size") or 0),
+                        "size": int(item.get("size") or 0),
+                        "sizeExact": bool(item.get("size")),
+                        "url": proxied(raw, self.settings.secret_key),
+                        "mode": "direct",
+                        "preview": True,
+                    }
+                ],
+                "loggedIn": bool(getattr(self.client, "logged_in", False)),
+                "audioId": 0,
+                "preview": True,
+                "note": "当前账号只能获取会员预览片段；登录有权限的账号后可获得完整集。",
+            }
         qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
         if not qualities:
             raise CastError("没有可用的清晰度")
@@ -188,7 +221,7 @@ class CastService:
         sig = signed_key(self.settings.secret_key, bvid, cid, qn)
         return f"/api/cast/{key}/index.m3u8?sig={sig}"
 
-    async def ensure(self, bvid: str, cid: int, qn: int) -> dict[str, Any]:
+    async def ensure(self, bvid: str, cid: int, qn: int, ep_id: int = 0, bangumi: bool = False) -> dict[str, Any]:
         key = session_key(bvid, cid, qn)
         async with self._lock:
             session = self._sessions.get(key)
@@ -202,7 +235,7 @@ class CastService:
             if len(self._sessions) >= MAX_SESSIONS:
                 oldest = min(self._sessions, key=lambda k: self._sessions[k]["usedAt"])
                 self._stop(self._sessions.pop(oldest))
-            session = await self._spawn(bvid, cid, qn, key)
+            session = await self._spawn(bvid, cid, qn, key, ep_id=ep_id, bangumi=bangumi)
             self._sessions[key] = session
             return session
 
@@ -213,8 +246,15 @@ class CastService:
         session["usedAt"] = time.time()
         return session
 
-    async def _spawn(self, bvid: str, cid: int, qn: int, key: str) -> dict[str, Any]:
-        data = await self._playurl(bvid, cid)
+    async def _spawn(
+        self, bvid: str, cid: int, qn: int, key: str, ep_id: int = 0, bangumi: bool = False
+    ) -> dict[str, Any]:
+        try:
+            data = await self._playurl(bvid, cid, ep_id=ep_id, bangumi=bangumi)
+        except TypeError as exc:
+            if "unexpected keyword" not in str(exc):
+                raise
+            data = await self._playurl(bvid, cid)
         qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
         chosen = choose_quality(qualities, qn)
         audios = (data.get("dash") or {}).get("audio") or []

@@ -9,6 +9,8 @@ import { toast } from '../store'
 const props = defineProps({
   bvid: { type: String, required: true },
   cid: { type: Number, required: true },
+  epId: { type: Number, default: 0 },
+  bangumi: { type: Boolean, default: false },
   title: { type: String, default: '' }
 })
 const emit = defineEmits(['close', 'play'])
@@ -37,7 +39,7 @@ const infoText = computed(() => {
     const item = selected.value
     if (!item) return ''
     const size = item.size ? ' · ' + formatBytes(item.size) : ''
-    return item.label + ' · ' + item.width + '×' + item.height + size + ' · 服务端直封，不转码'
+    return item.label + (item.preview ? ' · 当前账号可用预览片段' : ' · ' + item.width + '×' + item.height + size + ' · 服务端直封，不转码')
   }
   const data = state.mp4
   if (!data) return ''
@@ -49,7 +51,7 @@ async function loadOptions() {
   state.loading = true
   state.error = ''
   try {
-    const data = await api.castOptions(props.bvid, { cid: props.cid })
+    const data = await api.castOptions(props.bvid, { cid: props.cid, epId: props.epId, bangumi: props.bangumi })
     state.options = data
     const list = data.qualities || []
     state.qn = list.length ? list[0].qn : 0

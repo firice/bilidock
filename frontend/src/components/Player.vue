@@ -14,6 +14,7 @@ import { formatDuration } from '../utils/format'
 const props = defineProps({
   detail: { type: Object, required: true },
   cid: { type: Number, default: 0 },
+  epId: { type: Number, default: 0 },
   bangumi: { type: Boolean, default: false },
   subtitles: { type: Array, default: () => [] },
   activeSubtitle: { type: String, default: '' },
@@ -603,7 +604,7 @@ async function load() {
   cancelled = false
   try {
     const qn = Number(prefs.value.quality) || 120
-    const data = await api.playurl(bvid(), { cid: props.cid, qn, bangumi: props.bangumi })
+    const data = await api.playurl(bvid(), { cid: props.cid, qn, epId: props.epId, bangumi: props.bangumi })
     if (cancelled) return
     play.value = data
     pickStreams()
@@ -1006,6 +1007,8 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
       v-if="castOpen"
       :bvid="bvid()"
       :cid="props.cid"
+      :ep-id="props.epId"
+      :bangumi="props.bangumi"
       :title="props.detail.title || ''"
       @close="castOpen = false"
       @play="playDirect"

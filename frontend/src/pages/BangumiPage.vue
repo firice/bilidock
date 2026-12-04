@@ -88,6 +88,7 @@ watch(() => [route.params.seasonId, route.query.ep], () => load())
             :key="currentEp.epId"
             :detail="playDetail"
             :cid="currentEp.cid"
+            :ep-id="currentEp.epId"
             bangumi
             :subtitles="[]"
             :start-time="0"

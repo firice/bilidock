@@ -264,6 +264,8 @@ class Downloads:
         qn: int,
         title: str,
         page: int,
+        ep_id: int = 0,
+        bangumi: bool = False,
     ) -> dict[str, Any]:
 
         provider = self.cast_provider
@@ -285,7 +287,9 @@ class Downloads:
             return cached
 
         ctx.update(stage="准备投屏通道", progress=0.04, message="正在通过投屏通道获取 1080P 音画一体流")
-        session = asyncio.run(self._hls_capture(ctx, cast, bvid, cid, qn, uuid.uuid4().hex[:8]))
+        session = asyncio.run(
+            self._hls_capture(ctx, cast, bvid, cid, qn, uuid.uuid4().hex[:8], ep_id=ep_id, bangumi=bangumi)
+        )
         workdir = Path(session["dir"])
         quality = int(session.get("qn") or qn)
         label = str(session.get("label") or "")
@@ -330,7 +334,15 @@ class Downloads:
         }
 
     async def _hls_capture(
-        self, ctx: JobContext, cast: CastService, bvid: str, cid: int, qn: int, tag: str
+        self,
+        ctx: JobContext,
+        cast: CastService,
+        bvid: str,
+        cid: int,
+        qn: int,
+        tag: str,
+        ep_id: int = 0,
+        bangumi: bool = False,
     ) -> dict[str, Any]:
         from .bili.session import bili_session
 
@@ -339,7 +351,12 @@ class Downloads:
                 service = cast.isolated(client, tag)
             except AttributeError as exc:
                 raise RuntimeError("投屏服务不兼容：缺少 isolated() 方法") from exc
-            session = await service.ensure(bvid, cid, qn)
+            try:
+                session = await service.ensure(bvid, cid, qn, ep_id=ep_id, bangumi=bangumi)
+            except TypeError as exc:
+                if "unexpected keyword" not in str(exc):
+                    raise
+                session = await service.ensure(bvid, cid, qn)
             try:
                 await self._hls_wait(ctx, session)
             except Exception:
@@ -538,7 +555,7 @@ class Downloads:
         if mode == "mixed":
             return self._run_mixed(ctx, payload, bvid, cid, qn, title, page, bangumi, ep_id)
         if mode == "hls":
-            return self._run_hls(ctx, payload, bvid, cid, qn, title, page)
+            return self._run_hls(ctx, payload, bvid, cid, qn, title, page, ep_id=ep_id, bangumi=bangumi)
 
         ctx.update(stage="获取播放地址", progress=0.03)
         play = asyncio.run(self._fetch_playurl(bvid, cid, qn, bangumi, ep_id))

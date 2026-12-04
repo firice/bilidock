@@ -28,12 +28,19 @@ def _forbidden(message: str) -> HTTPException:
 @router.get(
     "/video/{bvid}/cast/options", description="投屏可用的清晰度（含游客可用的 1080P），返回带签名的 m3u8 地址。"
 )
-async def cast_options(request: Request, bvid: str, cid: int = Query(..., ge=1)):
+async def cast_options(
+    request: Request, bvid: str, cid: int = Query(..., ge=1), ep_id: int = Query(0, ge=0), bangumi: bool = False
+):
 
     service = _service(request)
     settings = _settings(request)
     try:
-        data = await service.options(bvid, cid)
+        try:
+            data = await service.options(bvid, cid, ep_id=ep_id, bangumi=bangumi)
+        except TypeError as exc:
+            if "unexpected keyword" not in str(exc):
+                raise
+            data = await service.options(bvid, cid)
     except CastError as exc:
         raise HTTPException(status_code=400, detail={"code": "cast_unavailable", "message": str(exc)}) from exc
     except Exception as exc:
@@ -41,6 +48,9 @@ async def cast_options(request: Request, bvid: str, cid: int = Query(..., ge=1))
             status_code=502, detail={"code": "cast_upstream", "message": f"获取投屏清晰度失败：{exc}"}
         ) from exc
     for item in data["qualities"]:
+        if item.get("mode") == "direct":
+            item["desc"] = "会员预览直链 · 当前账号可用片段"
+            continue
         item["url"] = service.playlist_url(bvid, cid, int(item["qn"]))
         item["mode"] = "remux"
         item["desc"] = "服务端直封 HLS · 不转码"

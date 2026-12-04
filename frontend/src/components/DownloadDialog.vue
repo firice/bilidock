@@ -143,7 +143,7 @@ async function loadCast() {
   castLoading.value = true
   castError.value = ''
   try {
-    const data = await api.castOptions(props.detail.bvid, { cid: props.cid })
+    const data = await api.castOptions(props.detail.bvid, { cid: props.cid, epId: props.epId, bangumi: props.bangumi })
     const list = data.qualities || []
     castQualities.value = list
     if (list.length) {

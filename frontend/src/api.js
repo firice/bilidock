@@ -200,8 +200,8 @@ export const api = {
   progressive: (bvid, { cid, qn, epId } = {}) =>
     get(`/api/video/${enc(bvid)}/progressive`, { cid, qn, ep_id: epId }, { timeout: 20000 }),
 
-  castOptions: (bvid, { cid } = {}) =>
-    get(`/api/video/${enc(bvid)}/cast/options`, { cid }, { timeout: 30000 }),
+  castOptions: (bvid, { cid, epId, bangumi = false } = {}) =>
+    get(`/api/video/${enc(bvid)}/cast/options`, { cid, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 30000 }),
   playlists: (options) => get('/api/playlists', null, { timeout: 15000, ...options }),
   createPlaylist: (payload) => post('/api/playlists', payload),
   playlistDetail: (id, options) => get(`/api/playlists/${enc(id)}`, null, { timeout: 15000, ...options }),
