@@ -286,10 +286,22 @@ class Downloads:
             ctx.update(stage="完成", progress=0.99)
             return cached
 
-        ctx.update(stage="准备投屏通道", progress=0.04, message="正在通过投屏通道获取 1080P 音画一体流")
-        session = asyncio.run(
-            self._hls_capture(ctx, cast, bvid, cid, qn, uuid.uuid4().hex[:8], ep_id=ep_id, bangumi=bangumi)
-        )
+        ctx.update(stage="准备投屏通道", progress=0.04, message="正在通过投屏通道获取音画一体流")
+        try:
+            session = asyncio.run(
+                self._hls_capture(ctx, cast, bvid, cid, qn, uuid.uuid4().hex[:8], ep_id=ep_id, bangumi=bangumi)
+            )
+        except Exception as exc:
+            if not bangumi or not ep_id:
+                raise
+            preview = asyncio.run(self._fetch_progressive(bvid, cid, qn, True, ep_id))
+            if not preview or not preview.get("rawUrl"):
+                raise RuntimeError(f"番剧投屏失败，且当前账号没有可用预览直链：{exc}") from exc
+            result = self._run_mixed(ctx, payload, bvid, cid, qn, title, page, True, ep_id)
+            result["preview"] = bool(preview.get("isPreview", True))
+            result["qualityLabel"] = "会员预览片段" if result["preview"] else preview.get("desc", "")
+            result["fallback"] = "pgc-preview-direct"
+            return result
         workdir = Path(session["dir"])
         quality = int(session.get("qn") or qn)
         label = str(session.get("label") or "")
@@ -351,12 +363,7 @@ class Downloads:
                 service = cast.isolated(client, tag)
             except AttributeError as exc:
                 raise RuntimeError("投屏服务不兼容：缺少 isolated() 方法") from exc
-            try:
-                session = await service.ensure(bvid, cid, qn, ep_id=ep_id, bangumi=bangumi)
-            except TypeError as exc:
-                if "unexpected keyword" not in str(exc):
-                    raise
-                session = await service.ensure(bvid, cid, qn)
+            session = await service.ensure(bvid, cid, qn, ep_id=ep_id, bangumi=bangumi)
             try:
                 await self._hls_wait(ctx, session)
             except Exception:

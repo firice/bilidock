@@ -21,6 +21,7 @@ const castVideo = ref(null)
 const qualities = computed(() => (state.options && state.options.qualities) || [])
 const selected = computed(() => qualities.value.find((item) => item.qn === state.qn) || qualities.value[0] || null)
 const note = computed(() => (state.options && state.options.note) || '')
+const selectedMode = computed(() => (selected.value && selected.value.mode) || 'remux')
 
 const mp4Fallback = computed(() => {
   const data = state.mp4
@@ -39,7 +40,8 @@ const infoText = computed(() => {
     const item = selected.value
     if (!item) return ''
     const size = item.size ? ' · ' + formatBytes(item.size) : ''
-    return item.label + (item.preview ? ' · 当前账号可用预览片段' : ' · ' + item.width + '×' + item.height + size + ' · 服务端直封，不转码')
+    if (item.mode === 'direct' || item.preview) return item.label + ' · 当前账号可用预览片段 · 直链投屏'
+    return item.label + ' · ' + item.width + '×' + item.height + size + ' · 服务端直封，不转码'
   }
   const data = state.mp4
   if (!data) return ''
@@ -144,7 +146,7 @@ onMounted(async () => {
               type="button"
               @click="setMode('hls')"
             >
-              直封 HLS · 含 1080P
+              {{ selectedMode === 'direct' ? '会员预览直链' : '直封 HLS' }}
             </button>
             <button
               class="cast-mode"

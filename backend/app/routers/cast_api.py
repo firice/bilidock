@@ -35,12 +35,7 @@ async def cast_options(
     service = _service(request)
     settings = _settings(request)
     try:
-        try:
-            data = await service.options(bvid, cid, ep_id=ep_id, bangumi=bangumi)
-        except TypeError as exc:
-            if "unexpected keyword" not in str(exc):
-                raise
-            data = await service.options(bvid, cid)
+        data = await service.options(bvid, cid, ep_id=ep_id, bangumi=bangumi)
     except CastError as exc:
         raise HTTPException(status_code=400, detail={"code": "cast_unavailable", "message": str(exc)}) from exc
     except Exception as exc:

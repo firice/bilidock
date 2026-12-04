@@ -226,7 +226,7 @@ async def test_cast_spawn_reports_missing_ffmpeg_and_cleans_workdir(settings, mo
     service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
     service.settings = settings.model_copy(update={"ffmpeg_bin": "/nonexistent/ffmpeg"})
 
-    async def fake_playurl(bvid: str, cid: int) -> dict:
+    async def fake_playurl(bvid: str, cid: int, **kwargs) -> dict:
         return _dash_payload()
 
     service._playurl = fake_playurl

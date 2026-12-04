@@ -143,13 +143,15 @@ class CastService:
         return CastService(self.settings, client or self.client, root=root)
 
     async def _playurl(self, bvid: str, cid: int, ep_id: int = 0, bangumi: bool = False) -> dict[str, Any]:
-        endpoint = PGC_PLAYURL_URL if bangumi and ep_id else PLAYURL_URL
-        params = {"bvid": bvid, "cid": cid, "otype": "json", **TRY_LOOK_PARAMS}
         if bangumi and ep_id:
-            params.update({"ep_id": ep_id, "fnval": 4048, "fnver": 0, "fourk": 1})
+            from .bili import video as video_service
+
+            return await video_service.get_playurl(
+                self.client, self.settings, bvid, cid, qn=self.settings.default_quality, bangumi=True, ep_id=ep_id
+            )
         payload = await self.client.get_json(
-            endpoint,
-            params=params,
+            PLAYURL_URL,
+            params={"bvid": bvid, "cid": cid, "otype": "json", **TRY_LOOK_PARAMS},
             wbi=False,
             referer="https://www.bilibili.com/",
             extra_headers={"User-Agent": self.settings.user_agent},
@@ -167,7 +169,7 @@ class CastService:
         data = await self._playurl(bvid, cid, ep_id=ep_id, bangumi=bangumi)
         if data.get("durl"):
             item = data["durl"][0] or {}
-            raw = str(item.get("url") or "")
+            raw = str(item.get("rawUrl") or item.get("url") or "")
             quality = int(item.get("quality") or 0)
             return {
                 "qualities": [

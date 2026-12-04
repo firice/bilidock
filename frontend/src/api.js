@@ -158,10 +158,10 @@ export const api = {
     get(`/api/video/${enc(bvid)}/playurl`, { cid, qn, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
   formats: (bvid, { cid, qn, audio, page = 1, epId, bangumi = false } = {}, options) =>
     get(`/api/video/${enc(bvid)}/formats`, { cid, qn, audio, page, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
-  mpd: (bvid, { cid, qn, audio, bangumi = false }) =>
-    `/api/video/${enc(bvid)}/mpd${buildQuery({ cid, qn, audio, bangumi: bangumi ? 1 : 0 })}`,
-  streamUrl: (bvid, { cid, type = 'audio', qn, audioQn, page = 1, bangumi = false } = {}) =>
-    `/api/video/${enc(bvid)}/stream${buildQuery({ cid, type, qn, audioQn, page, bangumi: bangumi ? 1 : 0 })}`,
+  mpd: (bvid, { cid, qn, audio, epId, bangumi = false }) =>
+    `/api/video/${enc(bvid)}/mpd${buildQuery({ cid, qn, audio, ep_id: epId, bangumi: bangumi ? 1 : 0 })}`,
+  streamUrl: (bvid, { cid, type = 'audio', qn, audioQn, page = 1, epId, bangumi = false } = {}) =>
+    `/api/video/${enc(bvid)}/stream${buildQuery({ cid, type, qn, audioQn, page, ep_id: epId, bangumi: bangumi ? 1 : 0 })}`,
   related: (bvid, options) => get(`/api/video/${enc(bvid)}/related`, null, { timeout: 20000, ...options }),
   danmaku: (bvid, cid, options) =>
     get(`/api/video/${enc(bvid)}/danmaku`, { cid }, { timeout: 20000, ...options }),

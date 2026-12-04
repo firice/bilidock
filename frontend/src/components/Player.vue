@@ -82,6 +82,7 @@ function mpdUrl() {
     cid: props.cid,
     qn: currentQn.value || undefined,
     audio: currentAudio.value || undefined,
+    epId: props.epId,
     bangumi: props.bangumi
   })
 }
@@ -95,7 +96,7 @@ function audioStream() {
 function audioStreamUrl() {
   const stream = audioStream()
   if (!stream) return ''
-  return api.streamUrl(bvid(), { cid: props.cid, type: 'audio', audioQn: stream.id, bangumi: props.bangumi })
+  return api.streamUrl(bvid(), { cid: props.cid, type: 'audio', audioQn: stream.id, epId: props.epId, bangumi: props.bangumi })
 }
 
 function scheduleAudioRefresh() {

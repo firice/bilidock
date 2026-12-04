@@ -11,7 +11,7 @@ const props = defineProps({
   cid: { type: Number, required: true },
   epId: { type: Number, default: 0 },
   page: { type: Number, default: 1 },
-  ep: { type: [String, Number], default: '' },
+  ep: { type: Number, default: 0 },
   bangumi: { type: Boolean, default: false }
 })
 const emit = defineEmits(['close'])
@@ -32,6 +32,7 @@ const castQualities = ref([])
 const castQn = ref(80)
 const castError = ref('')
 const castLoading = ref(false)
+const castPreview = ref(false)
 let timer = null
 
 const videos = computed(() => (state.formats && state.formats.videos) || [])
@@ -109,7 +110,7 @@ const options = computed(() => {
       tag: '服务端转存',
       tone: 'pink',
       size: '',
-      quality: ''
+      quality: castPreview.value ? '当前账号可用预览片段' : ''
     },
     {
       id: 'subtitle',
@@ -146,6 +147,7 @@ async function loadCast() {
     const data = await api.castOptions(props.detail.bvid, { cid: props.cid, epId: props.epId, bangumi: props.bangumi })
     const list = data.qualities || []
     castQualities.value = list
+    castPreview.value = Boolean(data.preview || list.some((item) => item.preview || item.mode === 'direct'))
     if (list.length) {
       const hit = list.find((item) => Number(item.qn) === Number(state.qn))
       castQn.value = hit ? Number(hit.qn) : Number(list[0].qn)
@@ -205,7 +207,7 @@ async function start() {
       page: props.page,
       epId: props.epId,
       bangumi: props.bangumi,
-      ep: props.ep,
+      ep: props.ep || props.epId || 0,
       ...(state.type === 'subtitle' || state.type === 'danmaku'
         ? { format: state.type === 'danmaku' ? 'ass' : state.textFormat, lang: state.lang }
         : {})

@@ -80,7 +80,7 @@ class FakeCastService:
         self.tag = tag
         return self
 
-    async def ensure(self, bvid: str, cid: int, qn: int) -> dict:
+    async def ensure(self, bvid: str, cid: int, qn: int, **kwargs) -> dict:
         self.ensured.append((bvid, cid, qn))
         self.workdir.mkdir(parents=True, exist_ok=True)
         (self.workdir / "index.m3u8").write_text(

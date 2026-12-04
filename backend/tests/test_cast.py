@@ -88,6 +88,42 @@ def test_cast_quality_falls_back_to_nearest_lower_quality():
     assert chosen["qn"] == 64
 
 
+async def test_cast_options_returns_direct_member_preview(settings, monkeypatch):
+    service = cast_mod.CastService(settings, None)
+
+    async def preview_playurl(bvid, cid, ep_id=0, bangumi=False):
+        assert bvid == "BV1example"
+        assert cid == 99
+        assert ep_id == 7332814
+        assert bangumi is True
+        return {
+            "dash": False,
+            "bangumi": True,
+            "isPreview": True,
+            "durl": [
+                {
+                    "id": 32,
+                    "quality": 32,
+                    "rawUrl": "https://upos-sz.bilivideo.com/preview.mp4",
+                    "url": "/media?u=preview",
+                    "size": 1200,
+                }
+            ],
+        }
+
+    async def reject_unused(*args, **kwargs):
+        raise AssertionError("PGC must use the video service")
+
+    monkeypatch.setattr(service, "_playurl", preview_playurl)
+    result = await service.options("BV1example", 99, ep_id=7332814, bangumi=True)
+    item = result["qualities"][0]
+    assert result["preview"] is True
+    assert item["mode"] == "direct"
+    assert item["preview"] is True
+    assert item["url"].startswith("/media?u=")
+    assert "预览" in item["label"]
+
+
 def test_session_key_roundtrip():
     key = cast_mod.session_key("BV1xx411c7mD", 123, 80)
     assert key == "BV1xx411c7mD.123.80"
@@ -142,7 +178,7 @@ async def test_segment_endpoint_rejects_bad_extension(app, api):
 async def test_cast_options_reports_upstream_error(app, api, monkeypatch):
     service = app.state.cast
 
-    async def boom(bvid, cid):
+    async def boom(bvid, cid, **kwargs):
         raise cast_mod.CastError("这个视频没有可投屏的 DASH 音视频轨")
 
     monkeypatch.setattr(service, "options", boom)
@@ -154,7 +190,10 @@ async def test_cast_options_reports_upstream_error(app, api, monkeypatch):
 async def test_cast_options_shape(app, api, monkeypatch):
     service = app.state.cast
 
-    async def fake(bvid, cid):
+    seen = {}
+
+    async def fake(bvid, cid, **kwargs):
+        seen.update(kwargs)
         return {
             "qualities": [
                 {"qn": 80, "label": "1080P 高清", "width": 1920, "height": 1080, "size": 100, "sizeExact": True}
@@ -166,10 +205,11 @@ async def test_cast_options_shape(app, api, monkeypatch):
 
     monkeypatch.setattr(service, "options", fake)
     monkeypatch.setattr(service, "playlist_url", lambda bvid, cid, qn: f"/api/cast/{bvid}.{cid}.{qn}/index.m3u8?sig=x")
-    resp = await api.get("/api/video/BV1xx411c7mD/cast/options?cid=1")
+    resp = await api.get("/api/video/BV1xx411c7mD/cast/options", params={"cid": 1, "ep_id": 7332814, "bangumi": True})
     assert resp.status_code == 200
     body = resp.json()
     item = body["qualities"][0]
     assert item["qn"] == 80 and item["mode"] == "remux"
     assert item["url"].startswith("/api/cast/")
     assert "不转码" in item["desc"]
+    assert seen == {"ep_id": 7332814, "bangumi": True}
