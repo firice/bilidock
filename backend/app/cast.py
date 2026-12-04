@@ -144,22 +144,39 @@ class CastService:
         return CastService(self.settings, client or self.client, root=root)
 
     async def _playurl(self, bvid: str, cid: int, ep_id: int = 0, bangumi: bool = False) -> dict[str, Any]:
+        pgc = None
         if bangumi and ep_id:
             from .bili import video as video_service
 
-            return await video_service.get_playurl(
-                self.client, self.settings, bvid, cid, qn=self.settings.default_quality, bangumi=True, ep_id=ep_id
+            try:
+                pgc = await video_service.get_playurl(
+                    self.client, self.settings, bvid, cid, qn=self.settings.default_quality, bangumi=True, ep_id=ep_id
+                )
+            except Exception:
+                pgc = None
+        try:
+            payload = await self.client.get_json(
+                PLAYURL_URL,
+                params={"bvid": bvid, "cid": cid, "otype": "json", **TRY_LOOK_PARAMS},
+                wbi=False,
+                referer="https://www.bilibili.com/",
+                extra_headers={"User-Agent": self.settings.user_agent},
+                what="获取投屏地址",
             )
-        payload = await self.client.get_json(
-            PLAYURL_URL,
-            params={"bvid": bvid, "cid": cid, "otype": "json", **TRY_LOOK_PARAMS},
-            wbi=False,
-            referer="https://www.bilibili.com/",
-            extra_headers={"User-Agent": self.settings.user_agent},
-            what="获取投屏地址",
-        )
-        data = payload.get("data") or {}
-        if not (data.get("dash") or {}).get("video"):
+            data = payload.get("data") or {}
+        except Exception:
+            data = {}
+        ugc_video = (data.get("dash") or {}).get("video") or []
+        if pgc and pgc.get("qualities") and ugc_video:
+            pgc_height = max(int(x.get("height") or 0) for x in pgc["qualities"])
+            ugc_height = max(int(x.get("height") or 0) for x in ugc_video)
+            if not pgc.get("isPreview") and pgc_height >= ugc_height:
+                return pgc
+            if ugc_height > pgc_height or pgc.get("isPreview"):
+                return data
+        if pgc and (pgc.get("qualities") or pgc.get("durl")):
+            return pgc
+        if not ugc_video:
             durl = data.get("durl") or []
             if durl and (durl[0] or {}).get("url"):
                 return {"durl": durl, "isPreview": bool(data.get("isPreview")), "preview": True}
