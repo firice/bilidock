@@ -154,10 +154,10 @@ export const api = {
   searchOptions: (options) => get('/api/search/options', null, options),
 
   video: (bvid, p = 1, options) => get(`/api/video/${enc(bvid)}`, { p }, { timeout: 20000, ...options }),
-  playurl: (bvid, { cid, qn, bangumi = false }, options) =>
-    get(`/api/video/${enc(bvid)}/playurl`, { cid, qn, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
-  formats: (bvid, { cid, qn, audio, page = 1, bangumi = false } = {}, options) =>
-    get(`/api/video/${enc(bvid)}/formats`, { cid, qn, audio, page, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
+  playurl: (bvid, { cid, qn, epId, bangumi = false }, options) =>
+    get(`/api/video/${enc(bvid)}/playurl`, { cid, qn, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
+  formats: (bvid, { cid, qn, audio, page = 1, epId, bangumi = false } = {}, options) =>
+    get(`/api/video/${enc(bvid)}/formats`, { cid, qn, audio, page, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
   mpd: (bvid, { cid, qn, audio, bangumi = false }) =>
     `/api/video/${enc(bvid)}/mpd${buildQuery({ cid, qn, audio, bangumi: bangumi ? 1 : 0 })}`,
   streamUrl: (bvid, { cid, type = 'audio', qn, audioQn, page = 1, bangumi = false } = {}) =>
@@ -197,8 +197,8 @@ export const api = {
   bangumiTimeline: ({ types = '1', before = 0, after = 6 } = {}, options) =>
     get('/api/bangumi/timeline', { types, before, after }, { timeout: 20000, ...options }),
 
-  progressive: (bvid, { cid, qn } = {}) =>
-    get(`/api/video/${enc(bvid)}/progressive`, { cid, qn }, { timeout: 20000 }),
+  progressive: (bvid, { cid, qn, epId } = {}) =>
+    get(`/api/video/${enc(bvid)}/progressive`, { cid, qn, ep_id: epId }, { timeout: 20000 }),
 
   castOptions: (bvid, { cid } = {}) =>
     get(`/api/video/${enc(bvid)}/cast/options`, { cid }, { timeout: 30000 }),

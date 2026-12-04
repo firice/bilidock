@@ -329,9 +329,10 @@ async def test_playurl_uses_html5_progressive_as_last_resort(settings):
 async def test_playurl_bangumi_flag_goes_straight_to_pgc(settings):
     client = StubClient().on(video_service.PGC_PLAYURL_URL, None, pgc_dash_payload())
 
-    play = await video_service.get_playurl(client, settings, BANGUMI_BV, 126679498, bangumi=True)
+    play = await video_service.get_playurl(client, settings, BANGUMI_BV, 126679498, bangumi=True, ep_id=267852)
 
     assert client.urls() == [video_service.PGC_PLAYURL_URL]
+    assert client.calls[0]["params"]["ep_id"] == 267852
     assert play["dash"] is True
     assert play["bangumi"] is True
     assert len(play["qualities"]) == 3

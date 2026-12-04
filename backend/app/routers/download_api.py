@@ -24,7 +24,9 @@ class DownloadPayload(BaseModel):
     type: str = "video"
     title: str = ""
     page: int = 1
+    ep: int = 0
     bangumi: bool = False
+    epId: int = 0
 
     format: str = ""
     lang: str = ""
@@ -36,6 +38,7 @@ class BatchItem(BaseModel):
     cid: int = 0
     title: str = ""
     page: int = 1
+    ep: int = 0
     bangumi: bool = False
 
 

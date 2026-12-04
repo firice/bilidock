@@ -112,9 +112,12 @@ async def video_playurl(
     cid: int = Query(..., ge=1),
     qn: int | None = None,
     bangumi: bool = False,
+    ep_id: int = Query(0, ge=0),
 ):
     bvid = video_service.parse_bvid(bvid)
-    return await video_service.get_playurl(_bili(request), _settings(request), bvid, cid, qn=qn, bangumi=bangumi)
+    return await video_service.get_playurl(
+        _bili(request), _settings(request), bvid, cid, qn=qn, bangumi=bangumi, ep_id=ep_id
+    )
 
 
 def _pick_video(play: dict[str, Any], qn: int | None) -> dict[str, Any] | None:
@@ -206,11 +209,12 @@ async def video_progressive(
     bvid: str,
     cid: int = Query(..., ge=1),
     qn: int | None = None,
+    ep_id: int = Query(0, ge=0),
 ):
 
     bvid = video_service.parse_bvid(bvid)
     try:
-        stream = await video_service.get_progressive(_bili(request), _settings(request), bvid, cid, qn=qn)
+        stream = await video_service.get_progressive(_bili(request), _settings(request), bvid, cid, qn=qn, ep_id=ep_id)
     except BiliError as exc:
         status = 409 if exc.code == -10403 else exc.status
         raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message}) from exc
@@ -239,13 +243,16 @@ async def video_formats(
     qn: int | None = None,
     audio: int | None = None,
     bangumi: bool = False,
+    ep_id: int = Query(0, ge=0),
     page: int = Query(1, ge=1),
     sizes_probe: bool = Query(True, alias="sizes"),
 ):
 
     bvid = video_service.parse_bvid(bvid)
     cid = await _resolve_cid(request, bvid, cid, page)
-    play = await video_service.get_playurl(_bili(request), _settings(request), bvid, cid, qn=qn, bangumi=bangumi)
+    play = await video_service.get_playurl(
+        _bili(request), _settings(request), bvid, cid, qn=qn, bangumi=bangumi, ep_id=ep_id
+    )
     duration = int(play.get("duration") or 0)
 
     def enrich(stream: dict[str, Any], kind: str) -> dict[str, Any]:

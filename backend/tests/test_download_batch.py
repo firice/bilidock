@@ -85,6 +85,19 @@ async def test_batch_download_unknown_kind_rejected(api: httpx.AsyncClient):
     assert "kind" in res.text
 
 
+async def test_batch_download_explicit_items_preserve_episode_and_page(api: httpx.AsyncClient, queued):
+    res = await api.post(
+        "/api/download/batch",
+        json={
+            "items": [{"bvid": "BV1", "cid": 101, "page": 2, "ep": 733316}, {"bvid": "BV2", "cid": 202}],
+            "type": "audio",
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert queued[0]["page"] == 2
+    assert queued[0]["ep"] == 733316
+
+
 async def test_batch_download_explicit_items_still_work(api: httpx.AsyncClient, queued):
     res = await api.post(
         "/api/download/batch",
