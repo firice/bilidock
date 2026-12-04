@@ -105,9 +105,9 @@ const options = computed(() => {
     },
     {
       id: 'hls',
-      title: '投屏 HLS（音画一体）',
-      note: '服务端把 DASH 音视频直封成音画一体 m3u8 再转存 mp4；走投屏通道，游客也能拿 1080P，登录后上限更高',
-      tag: '服务端转存',
+      title: castPreview.value ? '投屏预览 MP4（音画一体）' : '投屏 HLS（音画一体）',
+      note: castPreview.value ? '当前账号只获得会员预览 MP4，直接保存可用片段；登录有权限的账号后才会启用完整 DASH HLS' : '服务端把 DASH 音视频直封成音画一体 m3u8 再转存 mp4；清晰度按当前账号权限和接口返回',
+      tag: castPreview.value ? '会员预览' : '服务端转存',
       tone: 'pink',
       size: '',
       quality: castPreview.value ? '当前账号可用预览片段' : ''
