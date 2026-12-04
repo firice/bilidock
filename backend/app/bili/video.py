@@ -472,6 +472,7 @@ async def get_progressive(
     cid: int,
     *,
     qn: int | None = None,
+    ep_id: int = 0,
 ) -> dict[str, Any]:
 
     preferred = qn or (HTML5_QUALITY_LOGGED_IN if client.logged_in else HTML5_QUALITY)
@@ -505,12 +506,12 @@ async def get_progressive(
             durl[0], data, settings, client, source="html5", is_preview=bool(data.get("is_preview"))
         )
 
-    ep_id = 0
-    try:
-        view = await fetch_view(client, bvid)
-        ep_id = bangumi_ep_id(view)
-    except BiliError:
-        ep_id = 0
+    if not ep_id:
+        try:
+            view = await fetch_view(client, bvid)
+            ep_id = bangumi_ep_id(view)
+        except BiliError:
+            ep_id = 0
     if ep_id:
         try:
             payload = await client.get_json(
@@ -718,6 +719,7 @@ async def get_playurl(
     *,
     qn: int | None = None,
     bangumi: bool = False,
+    ep_id: int = 0,
 ) -> dict[str, Any]:
 
     qn = qn or settings.default_quality
@@ -725,7 +727,7 @@ async def get_playurl(
     view: dict[str, Any] = {}
     if bangumi:
         try:
-            return await _playurl_pgc(client, settings, bvid, cid, qn=qn)
+            return await _playurl_pgc(client, settings, bvid, cid, qn=qn, ep_id=ep_id)
         except BiliError as exc:
             errors.append(exc)
     try:

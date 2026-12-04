@@ -9,7 +9,9 @@ import { formatBitrate, formatBytes, formatDuration } from '../utils/format'
 const props = defineProps({
   detail: { type: Object, required: true },
   cid: { type: Number, required: true },
+  epId: { type: Number, default: 0 },
   page: { type: Number, default: 1 },
+  ep: { type: [String, Number], default: '' },
   bangumi: { type: Boolean, default: false }
 })
 const emit = defineEmits(['close'])
@@ -201,6 +203,7 @@ async function start() {
       title: props.detail.title || '',
       page: props.page,
       bangumi: props.bangumi,
+      ep: props.ep,
       ...(state.type === 'subtitle' || state.type === 'danmaku'
         ? { format: state.type === 'danmaku' ? 'ass' : state.textFormat, lang: state.lang }
         : {})

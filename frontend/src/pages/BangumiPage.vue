@@ -37,7 +37,8 @@ const playDetail = computed(() => {
     cover: ep.cover || data.value.cover,
     owner: data.value.upInfo || { mid: 0, name: '', avatar: '' },
     duration: ep.duration,
-    pages: [{ cid: ep.cid, page: 1, part: ep.title, duration: ep.duration }]
+    pages: [{ cid: ep.cid, page: 1, part: ep.title, duration: ep.duration }],
+    epId: ep.epId
   }
 })
 
@@ -151,6 +152,7 @@ watch(() => [route.params.seasonId, route.query.ep], () => load())
       v-if="downloadOpen && playDetail && currentEp && currentEp.cid"
       :detail="playDetail"
       :cid="currentEp.cid"
+      :ep="currentEp.epId"
       bangumi
       @close="downloadOpen = false"
     />

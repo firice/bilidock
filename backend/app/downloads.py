@@ -134,12 +134,14 @@ class Downloads:
         chosen = next((p for p in pages if int(p.get("page") or 0) == int(page)), pages[0])
         return int(chosen.get("cid") or 0)
 
-    async def _fetch_playurl(self, bvid: str, cid: int, qn: int, bangumi: bool) -> dict[str, Any]:
+    async def _fetch_playurl(self, bvid: str, cid: int, qn: int, bangumi: bool, ep_id: int = 0) -> dict[str, Any]:
 
         from .bili.session import bili_session
 
         async with bili_session(self.settings, self.store) as client:
-            return await video_service.get_playurl(client, self.settings, bvid, cid, qn=qn, bangumi=bangumi)
+            return await video_service.get_playurl(
+                client, self.settings, bvid, cid, qn=qn, bangumi=bangumi, ep_id=ep_id
+            )
 
     async def _fetch_detail(self, bvid: str) -> dict[str, Any]:
         from .bili.session import bili_session
@@ -170,10 +172,11 @@ class Downloads:
         title: str,
         page: int,
         bangumi: bool,
+        ep_id: int = 0,
     ) -> dict[str, Any]:
 
         ctx.update(stage="获取直链", progress=0.05)
-        stream = asyncio.run(self._fetch_progressive(bvid, cid, qn, bangumi))
+        stream = asyncio.run(self._fetch_progressive(bvid, cid, qn, bangumi, ep_id))
         if not stream or not stream.get("rawUrl"):
             raise RuntimeError("该视频没有免转码的直链（B 站只对部分清晰度提供）")
         suffix = "mp4"
@@ -244,11 +247,13 @@ class Downloads:
             "transcoded": False,
         }
 
-    async def _fetch_progressive(self, bvid: str, cid: int, qn: int, bangumi: bool) -> dict[str, Any] | None:
+    async def _fetch_progressive(
+        self, bvid: str, cid: int, qn: int, bangumi: bool, ep_id: int = 0
+    ) -> dict[str, Any] | None:
         from .bili.session import bili_session
 
         async with bili_session(self.settings, self.store) as client:
-            return await video_service.get_progressive(client, self.settings, bvid, cid, qn=qn)
+            return await video_service.get_progressive(client, self.settings, bvid, cid, qn=qn, ep_id=ep_id)
 
     def _run_hls(
         self,
@@ -529,13 +534,14 @@ class Downloads:
         title = payload.get("title") or bvid
         page = int(payload.get("page") or 1)
         bangumi = bool(payload.get("bangumi"))
+        ep_id = int(payload.get("epId") or payload.get("ep_id") or payload.get("ep") or 0)
         if mode == "mixed":
-            return self._run_mixed(ctx, payload, bvid, cid, qn, title, page, bangumi)
+            return self._run_mixed(ctx, payload, bvid, cid, qn, title, page, bangumi, ep_id)
         if mode == "hls":
             return self._run_hls(ctx, payload, bvid, cid, qn, title, page)
 
         ctx.update(stage="获取播放地址", progress=0.03)
-        play = asyncio.run(self._fetch_playurl(bvid, cid, qn, bangumi))
+        play = asyncio.run(self._fetch_playurl(bvid, cid, qn, bangumi, ep_id))
         chosen, audio = self._pick_streams(play, qn, payload.get("audioQn"))
         if mode == "audio" and audio:
             chosen = audio
