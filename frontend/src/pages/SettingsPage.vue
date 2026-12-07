@@ -273,6 +273,13 @@ onMounted(() => {
             <option :value="30216">64K</option>
           </select>
         </label>
+        <label class="field">
+          <span class="field-label">外观主题</span>
+          <select class="select" :value="prefs.theme" @change="update({ theme: $event.target.value })">
+            <option value="dark">深色</option>
+            <option value="light">浅色</option>
+          </select>
+        </label>
       </div>
 
       <div class="switch-row">
