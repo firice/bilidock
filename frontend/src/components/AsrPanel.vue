@@ -40,6 +40,7 @@ function rememberJob(id) {
   try { window.localStorage.setItem(jobStorageKey(), id) } catch {}
 }
 const error = ref('')
+const sourceLabel = computed(() => props.bvid ? 'B 站视频' : '音频来源')
 const filter = ref('')
 const activeFormat = ref('srt')
 let source = null
@@ -320,6 +321,7 @@ onMounted(loadTranslateModels)
       <div class="asr-title">
         <AppIcon name="sparkles" :size="17" />
         AI 音频转写
+        <span class="badge badge-blue">{{ sourceLabel }}</span>
         <span class="badge badge-blue">{{ PROVIDER_LABELS[meta.provider] || '讯飞听写' }}</span>
       </div>
       <span v-if="meta.model" class="asr-model">{{ meta.model }}</span>

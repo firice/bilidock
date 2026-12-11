@@ -1,11 +1,14 @@
 <script setup>
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { api, isAborted } from '../api'
 import { PROVIDER_LABELS, loadAsrJobs, removeAsrJob, store, toast, upsertAsrJob } from '../store'
 import { formatDuration, relativeTime } from '../utils/format'
+
+const router = useRouter()
 
 const form = reactive({
   file: null,
@@ -19,6 +22,7 @@ const form = reactive({
 const uploading = ref(false)
 const uploadError = ref('')
 const activeJob = ref(null)
+const detailLoading = ref(false)
 const expanded = ref('')
 const fileInput = ref(null)
 let timer = null
@@ -80,6 +84,25 @@ function statusClass(status) {
   return 'st-' + (status || 'queued')
 }
 
+function sourceLabel(job) {
+  const payload = job && job.payload
+  if (payload && payload.source === 'upload') return '本地上传'
+  if (payload && payload.bvid) return 'B 站视频'
+  return '音频地址'
+}
+
+function jobTitle(job) {
+  return (job && job.payload && job.payload.title) || (job && job.result && job.result.title) || job.id
+}
+
+function backToVideo(job) {
+  const payload = job && job.payload
+  if (!payload || !payload.bvid) return
+  const query = { tab: 'asr' }
+  if (Number(payload.page) > 1) query.p = Number(payload.page)
+  router.push({ name: 'video', params: { bvid: payload.bvid }, query })
+}
+
 async function view(job) {
   if (expanded.value === job.id) {
     expanded.value = ''
@@ -88,14 +111,15 @@ async function view(job) {
   }
   expanded.value = job.id
   activeJob.value = job
-  if (!job.result || !job.result.segments) {
-    try {
-      const full = await api.asrJob(job.id)
-      activeJob.value = full
-      upsertAsrJob(full)
-    } catch (err) {
-      if (!isAborted(err)) toast(err.message, 'error')
-    }
+  detailLoading.value = true
+  try {
+    const full = await api.asrJob(job.id)
+    activeJob.value = full
+    upsertAsrJob(full)
+  } catch (err) {
+    if (!isAborted(err)) toast(err.message, 'error')
+  } finally {
+    detailLoading.value = false
   }
 }
 
@@ -219,9 +243,9 @@ onBeforeUnmount(() => {
           <button class="job-main" type="button" @click="view(job)">
             <span class="job-status" :class="statusClass(job.status)">{{ statusLabel(job.status) }}</span>
             <span class="job-info">
-              <span class="job-title">{{ job.title || job.id }}</span>
+              <span class="job-title">{{ jobTitle(job) }}</span>
               <span class="job-sub">
-                {{ relativeTime(job.updatedAt || job.createdAt) }}
+                {{ sourceLabel(job) }} · {{ relativeTime(job.updatedAt || job.createdAt) }}
                 <template v-if="job.result && job.result.segmentCount"> · {{ job.result.segmentCount }} 段</template>
                 <template v-if="job.result && job.result.language"> · {{ job.result.language }}</template>
               </span>
@@ -234,6 +258,7 @@ onBeforeUnmount(() => {
           </button>
 
           <div class="job-actions">
+            <button v-if="job.payload && job.payload.bvid" class="btn btn-sm btn-primary" type="button" @click="backToVideo(job)">回到视频</button>
             <button v-if="['queued', 'running'].includes(job.status)" class="btn btn-sm btn-danger" type="button" @click="cancel(job)">
               取消
             </button>
@@ -256,6 +281,8 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="expanded === job.id && activeJob" class="job-detail">
+            <p v-if="detailLoading" class="muted small">正在加载完整转写结果…</p>
+            <p v-else-if="activeJob.status === 'error'" class="job-error">{{ activeJob.message || activeJob.error || '转写失败' }}</p>
             <p v-if="activeJob.result && activeJob.result.summary && activeJob.result.summary.summary" class="job-summary">
               {{ activeJob.result.summary.summary }}
             </p>

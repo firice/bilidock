@@ -31,7 +31,7 @@ const router = useRouter()
 const detail = ref(null)
 const loading = ref(true)
 const error = ref('')
-const tab = ref(store.prefs.defaultTab === 'danmaku' ? 'danmaku' : 'comments')
+const tab = ref(route.query.tab === 'asr' ? 'asr' : (store.prefs.defaultTab === 'danmaku' ? 'danmaku' : 'comments'))
 const subtitles = ref([])
 const activeSubtitle = ref('')
 const downloadOpen = ref(false)
@@ -136,7 +136,7 @@ async function load() {
     const data = await api.video(bvid.value, pageNo.value)
     detail.value = data
     loadUpNext()
-    await Promise.allSettled([loadSubtitles(), loadDanmaku()])
+    await Promise.allSettled([loadSubtitles(), loadDanmaku(), loadExistingAsr()])
     if (history.value && history.value.progress > 5) {
       toast('已从上次观看位置继续', 'info', 2200)
     }
@@ -144,6 +144,20 @@ async function load() {
     if (!isAborted(err)) error.value = err.message || '视频加载失败'
   } finally {
     loading.value = false
+  }
+}
+
+async function loadExistingAsr() {
+  if (!detail.value || !cid.value) return
+  try {
+    const data = await api.asrJobs({ limit: 200 })
+    const match = (data.items || []).find((item) => {
+      const payload = item.payload || {}
+      return payload.source !== 'upload' && payload.bvid === detail.value.bvid && Number(payload.cid || 0) === Number(cid.value)
+    })
+    if (match) asrJobId.value = match.id
+  } catch (err) {
+    if (!isAborted(err)) console.warn('[BiliDock] 已有 AI 转写任务加载失败', err)
   }
 }
 
@@ -215,14 +229,14 @@ function startAsr() {
 }
 
 onMounted(load)
-watch(() => [route.params.bvid, route.query.p], (next, prev) => {
+watch(() => [route.params.bvid, route.query.p, route.query.tab], (next, prev) => {
   if (prev && next[0] !== prev[0]) {
     detail.value = null
     subtitles.value = []
     activeSubtitle.value = ''
     danmaku.value = []
     descExpanded.value = false
-    tab.value = 'comments'
+    tab.value = next[2] === 'asr' ? 'asr' : 'comments'
     asrJobId.value = ''
   }
   load()
