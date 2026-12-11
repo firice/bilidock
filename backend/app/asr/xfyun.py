@@ -160,6 +160,8 @@ class XfyunTranscriber(BaseTranscriber):
                 span_end = min(total_seconds, offset + chunk_seconds)
                 segments.extend(split_sentences(text, offset, span_end))
                 offset = span_end
+            if not segments:
+                raise TranscribeError("讯飞听写没有返回文字（音频可能是纯音乐或静音）")
         if progress:
             progress(1.0, "识别完成")
         return Transcript(
@@ -202,8 +204,6 @@ class XfyunTranscriber(BaseTranscriber):
             raise
         except Exception as exc:
             raise TranscribeError(f"讯飞听写连接失败：{exc}") from exc
-        if not text.strip():
-            raise TranscribeError("讯飞听写没有返回文字（音频可能是纯音乐或静音）")
         return text
 
     def _drain(self, ws, state: dict[int, str], text: str, *, block: float = 0.0) -> tuple[str, bool]:

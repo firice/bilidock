@@ -89,3 +89,50 @@ def test_transcriber_requires_ffmpeg_and_key(tmp_path):
     available, reason = xfyun.XfyunTranscriber(FakeSettings()).is_available()
     assert available is False
     assert "ffmpeg" in reason
+
+
+def test_transcriber_skips_empty_chunks_before_speech(monkeypatch, tmp_path):
+    class FakeSettings:
+        ffmpeg_bin = "ffmpeg"
+        xfyun_api_key = "k"
+        xfyun_api_secret = "s"
+        xfyun_chunk_seconds = 10
+        xfyun_push_delay = 0
+
+    pcm_path = tmp_path / "audio.pcm"
+
+    def fake_to_pcm(_src, out, _ffmpeg):
+        out.write_bytes(b"\x00" * (xfyun.SAMPLE_RATE * 2 * 20))
+        return out
+
+    monkeypatch.setattr(xfyun, "to_pcm", fake_to_pcm)
+    transcriber = xfyun.XfyunTranscriber(FakeSettings())
+    responses = iter(("", "后面有人说话。"))
+    monkeypatch.setattr(transcriber, "_recognise", lambda _piece, _language: next(responses))
+
+    transcript = transcriber.transcribe(tmp_path / "source.m4a", xfyun.TranscribeOptions())
+
+    assert [segment.text for segment in transcript.segments] == ["后面有人说话。"]
+    assert transcript.segments[0].start >= 10
+
+
+def test_transcriber_rejects_audio_when_all_chunks_are_empty(monkeypatch, tmp_path):
+    import pytest
+
+    class FakeSettings:
+        ffmpeg_bin = "ffmpeg"
+        xfyun_api_key = "k"
+        xfyun_api_secret = "s"
+        xfyun_chunk_seconds = 10
+        xfyun_push_delay = 0
+
+    def fake_to_pcm(_src, out, _ffmpeg):
+        out.write_bytes(b"\x00" * (xfyun.SAMPLE_RATE * 2 * 20))
+        return out
+
+    monkeypatch.setattr(xfyun, "to_pcm", fake_to_pcm)
+    transcriber = xfyun.XfyunTranscriber(FakeSettings())
+    monkeypatch.setattr(transcriber, "_recognise", lambda _piece, _language: "")
+
+    with pytest.raises(xfyun.TranscribeError, match="没有返回文字"):
+        transcriber.transcribe(tmp_path / "source.m4a", xfyun.TranscribeOptions())
