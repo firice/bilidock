@@ -99,8 +99,6 @@ def test_transcriber_skips_empty_chunks_before_speech(monkeypatch, tmp_path):
         xfyun_chunk_seconds = 10
         xfyun_push_delay = 0
 
-    pcm_path = tmp_path / "audio.pcm"
-
     def fake_to_pcm(_src, out, _ffmpeg):
         out.write_bytes(b"\x00" * (xfyun.SAMPLE_RATE * 2 * 20))
         return out
