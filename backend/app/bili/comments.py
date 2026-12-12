@@ -171,7 +171,8 @@ async def get_comments(
     is_end = bool(cursor.get("is_end")) or next_cursor <= 0
     total = parse_int(cursor.get("all_count"))
 
-    truncated_first_page = not cursor_in and total > len(replies) and len(replies) < 5
+    visible_count = len(replies) + sum(parse_int(reply.get("rcount")) for reply in replies)
+    truncated_first_page = not cursor_in and total > visible_count and len(replies) < 5
     limited = bool(not client.logged_in and is_end and truncated_first_page)
     return {
         "items": items,

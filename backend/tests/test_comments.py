@@ -238,6 +238,15 @@ class TestResultShape:
         assert result["limited"] is True
         assert len(result["items"]) == 3
 
+    async def test_nested_replies_are_included_before_flagging_comment_cap(self):
+        replies = [make_comment(rpid) for rpid in (1, 2, 3)]
+        replies[0]["rcount"] = 9
+        client = RecordingClient({"0": make_payload(next_cursor=0, is_end=True, replies=replies, total=12)})
+
+        result = await comments_service.get_comments(client, 80433022)
+
+        assert result["limited"] is False
+
     async def test_logged_in_is_never_limited(self):
         client = RecordingClient(
             {"0": make_payload(next_cursor=0, is_end=True, replies=[make_comment(1)], total=999)}, logged_in=True
