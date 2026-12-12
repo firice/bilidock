@@ -24,6 +24,7 @@ import {
 } from '../composables/useUpNext'
 import { findHistory, isFavorite, openLightbox, store, toast, toggleFavorite } from '../store'
 import { formatCount, formatDate, formatDuration, relativeTime } from '../utils/format'
+import { getResumeTime, isHistoryComplete } from '../utils/playback.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -49,6 +50,8 @@ const cid = computed(() => (currentPage.value && currentPage.value.cid) || 0)
 const aid = computed(() => (detail.value && detail.value.aid) || 0)
 const favorited = computed(() => (detail.value ? isFavorite(detail.value.bvid) : false))
 const history = computed(() => (detail.value ? findHistory(detail.value.bvid, cid.value) : null))
+const historyComplete = computed(() => isHistoryComplete(history.value))
+const resumeTime = computed(() => getResumeTime(history.value))
 const isBangumi = computed(() => route.name === 'bangumi')
 const source = computed(() => (store.settings && store.settings.features) || {})
 
@@ -137,7 +140,7 @@ async function load() {
     detail.value = data
     loadUpNext()
     await Promise.allSettled([loadSubtitles(), loadDanmaku(), loadExistingAsr()])
-    if (history.value && history.value.progress > 5) {
+    if (resumeTime.value > 5) {
       toast('已从上次观看位置继续', 'info', 2200)
     }
   } catch (err) {
@@ -259,7 +262,7 @@ watch(() => [route.params.bvid, route.query.p, route.query.tab], (next, prev) =>
             :bangumi="isBangumi"
             :subtitles="subtitles"
             :active-subtitle="activeSubtitle"
-            :start-time="history ? history.progress : 0"
+            :start-time="resumeTime"
             :autoplay="store.prefs.autoplay !== false"
             @subtitle-change="activeSubtitle = $event"
             @request-asr="startAsr"
@@ -405,12 +408,7 @@ watch(() => [route.params.bvid, route.query.p, route.query.tab], (next, prev) =>
                 <span v-if="upNext.queue.length" class="upnext-count">{{ upNext.queue.length }}</span>
               </span>
               <label class="upnext-switch" title="当前视频播完后自动播放队列里的下一项">
-                <input
-                  class="upnext-switch-input"
-                  type="checkbox"
-                  :checked="upNext.autoplay"
-                  @change="toggleAutoPlay"
-                />
+                <input class="upnext-switch-input" type="checkbox" :checked="upNext.autoplay" @change="toggleAutoPlay" />
                 <span class="upnext-switch-track" aria-hidden="true"><span class="upnext-switch-thumb" /></span>
                 <span class="upnext-switch-label">自动连播</span>
               </label>
@@ -515,9 +513,9 @@ watch(() => [route.params.bvid, route.query.p, route.query.tab], (next, prev) =>
           </div>
 
           <div v-if="history" class="card card-pad resume-card">
-            <span class="panel-title">上次看到</span>
+            <span class="panel-title">{{ historyComplete ? '已看完' : '上次看到' }}</span>
             <p class="muted small">{{ formatDuration(history.progress) }} / {{ formatDuration(history.duration) }}</p>
-            <button class="btn btn-sm" type="button" @click="seek(history.progress)">继续播放</button>
+            <button class="btn btn-sm" type="button" @click="seek(historyComplete ? 0 : history.progress)">{{ historyComplete ? '从头播放' : '继续播放' }}</button>
           </div>
         </aside>
       </div>

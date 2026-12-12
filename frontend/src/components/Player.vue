@@ -10,6 +10,7 @@ import { api, isAborted } from '../api'
 import { findNext, setCurrent, upNext } from '../composables/useUpNext'
 import { saveHistory, savePrefs, store, toast } from '../store'
 import { formatDuration } from '../utils/format'
+import { shouldLoopMedia } from '../utils/playback.js'
 
 const props = defineProps({
   detail: { type: Object, required: true },
@@ -39,6 +40,7 @@ const danmakuCount = ref(0)
 const danmakuLoaded = ref(false)
 const timeLabel = ref('00:00')
 const durationLabel = ref('00:00')
+const repeatCurrent = ref(typeof window !== 'undefined' && window.localStorage.getItem('bilidock.loop-current') === 'true')
 const sponsorSegments = ref([])
 const silenceSegments = ref([])
 const silenceLoading = ref(false)
@@ -251,6 +253,7 @@ function mount(url, type) {
       mount: danmakuMount.value
     }
   })
+  syncCurrentLoop()
   bindEvents()
   applySpeed(speed.value, { persist: false })
   if (danmakuItems.length) pushDanmaku(danmakuItems)
@@ -262,6 +265,18 @@ function destroyArt() {
   if (!art) return
   art = null
   player.destroy()
+}
+
+function syncCurrentLoop() {
+  if (!art || !art.video) return
+  art.video.loop = shouldLoopMedia(repeatCurrent.value, sleepMinutes.value)
+}
+
+function toggleRepeatCurrent() {
+  repeatCurrent.value = !repeatCurrent.value
+  try { window.localStorage.setItem('bilidock.loop-current', String(repeatCurrent.value)) } catch {}
+  syncCurrentLoop()
+  toast(repeatCurrent.value ? '单曲循环已开启' : '单曲循环已关闭', 'info', 1500)
 }
 
 function currentTime() {
@@ -281,6 +296,7 @@ function seekTo(seconds) {
 function bindEvents() {
   if (!art) return
   art.on('ready', () => {
+    syncCurrentLoop()
     if (pendingSeek > 1) {
       try {
         art.currentTime = Math.min(pendingSeek, Math.max(0, (art.duration || pendingSeek) - 0.4))
@@ -301,7 +317,12 @@ function bindEvents() {
     saveProgress(true)
     if (sleepMinutes.value === -1) {
       sleepMinutes.value = 0
+      syncCurrentLoop()
       toast('这一集播完，已按睡眠定时暂停', 'info', 2400)
+      return
+    }
+    if (repeatCurrent.value) {
+      replayCurrent()
       return
     }
     startAutoNext()
@@ -378,6 +399,10 @@ function startAutoNext() {
   if (!upNext.autoplay) return
   const next = findNext()
   if (!next || !next.bvid) return
+  if (next.bvid === bvid()) {
+    replayCurrent()
+    return
+  }
   autoNext.value = next
   autoNextLeft.value = AUTO_NEXT_SECONDS
   autoNextTimer = setInterval(() => {
@@ -735,6 +760,7 @@ function setSleepTimer(minutes) {
   clearSleepTimer()
   sleepMinutes.value = minutes
   sleepLeft.value = minutes > 0 ? minutes * 60 : 0
+  syncCurrentLoop()
   if (minutes === 0) {
     toast('已关闭睡眠定时', 'info', 1800)
     return
@@ -753,6 +779,14 @@ function setSleepTimer(minutes) {
       toast('睡眠定时到点，已暂停', 'info', 2600)
     }
   }, 1000)
+}
+
+function replayCurrent() {
+  if (!art) return
+  try {
+    art.currentTime = 0
+    art.play().catch(() => {})
+  } catch {}
 }
 
 const sleepLabel = computed(() => {
@@ -988,6 +1022,10 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
             </div>
           </Teleport>
         </div>
+        <button class="btn btn-sm btn-ghost" :class="{ 'loop-current-active': repeatCurrent }" type="button" :aria-pressed="repeatCurrent" :title="repeatCurrent ? '关闭单曲循环' : '开启单曲循环'" @click="toggleRepeatCurrent">
+          <span class="repeat-current-icon"><AppIcon name="sync" :size="15" /><span class="repeat-current-one">1</span></span>
+          单曲循环
+        </button>
         <button class="btn btn-sm btn-ghost" type="button" :title="prefs.danmaku === false ? '开启弹幕' : '关闭弹幕'" @click="toggleDanmaku">
           <AppIcon name="danmaku" :size="15" />
           {{ prefs.danmaku === false ? '弹幕已关' : '弹幕开' }}
@@ -1162,6 +1200,30 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
 .speed-btn.boosting {
   color: var(--blue);
   background: var(--blue-soft);
+}
+.loop-current-active {
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+}
+.repeat-current-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.repeat-current-one {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  display: grid;
+  width: 9px;
+  height: 9px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: currentColor;
+  font-size: 7px;
+  font-weight: 800;
+  line-height: 1;
 }
 .speed-item {
   border: 0;

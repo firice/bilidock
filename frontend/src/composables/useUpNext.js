@@ -1,6 +1,7 @@
 
 
 import { reactive, watch } from 'vue'
+import { getNextQueueItem } from '../utils/playback.js'
 
 export const UPNEXT_STORAGE_KEY = 'bilidock.upnext'
 const STORAGE_VERSION = 1
@@ -99,11 +100,7 @@ export function currentIndex() {
 }
 
 export function findNext() {
-  if (!upNext.queue.length || upNext.repeatMode === 'off') return null
-  const index = currentIndex()
-  if (upNext.repeatMode === 'one' && index >= 0) return upNext.queue[index]
-  if (index >= 0) return upNext.queue[index + 1] || (upNext.repeatMode === 'all' ? upNext.queue[0] : null)
-  return upNext.queue[0]
+  return getNextQueueItem(upNext.queue, upNext.current, upNext.repeatMode)
 }
 
 export function setCurrent(bvid) {
@@ -193,7 +190,6 @@ export function setRepeatMode(value) {
   const mode = ['off', 'all', 'one'].includes(value) ? value : 'all'
   upNext.repeatMode = mode
   try { localStorage.setItem('bilidock.repeat-mode', mode) } catch {}
-  upNext.autoplay = mode !== 'off'
 }
 
 export const KIND_LABELS = { season: '合集', series: '系列', fav: '收藏夹' }
