@@ -161,9 +161,10 @@ async def get_comments(
         raise NotFoundError("评论区不可用")
     cursor = data.get("cursor") or {}
     replies = data.get("replies") or []
+    top_replies = data.get("top_replies") or []
     items: list[dict[str, Any]] = []
     if not cursor_in:
-        for top in data.get("top_replies") or []:
+        for top in top_replies:
             items.append(parse_comment(top, is_top=True))
     for reply in replies:
         items.append(parse_comment(reply))
@@ -171,8 +172,21 @@ async def get_comments(
     is_end = bool(cursor.get("is_end")) or next_cursor <= 0
     total = parse_int(cursor.get("all_count"))
 
-    visible_count = len(replies) + sum(parse_int(reply.get("rcount")) for reply in replies)
-    truncated_first_page = not cursor_in and total > visible_count and len(replies) < 5
+    visible_comments = [*top_replies, *replies] if not cursor_in else replies
+    unique_visible_comments = []
+    seen_comment_ids: set[str] = set()
+    for comment in visible_comments:
+        comment_id = str(comment.get("rpid_str") or comment.get("rpid") or "")
+        if comment_id and comment_id in seen_comment_ids:
+            continue
+        if comment_id:
+            seen_comment_ids.add(comment_id)
+        unique_visible_comments.append(comment)
+    visible_nested_count = sum(
+        max(parse_int(comment.get("rcount")), len(comment.get("replies") or [])) for comment in unique_visible_comments
+    )
+    visible_count = len(unique_visible_comments) + max(_total_replies(cursor), visible_nested_count)
+    truncated_first_page = not cursor_in and total > visible_count
     limited = bool(not client.logged_in and is_end and truncated_first_page)
     return {
         "items": items,

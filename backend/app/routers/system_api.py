@@ -3,14 +3,16 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .. import runtime_settings
 from ..asr import translate_providers as providers_mod
 from ..bili.errors import BiliError
+from ..bili.video import DEFAULT_SPONSOR_CATEGORIES, SPONSOR_CATEGORIES, SPONSOR_SERVER
 from ..config import Settings
 from ..store import Store
 
@@ -26,6 +28,8 @@ DEFAULT_PREFS = {
     "danmakuArea": 0.5,
     "autoplay": True,
     "skipSponsor": True,
+    "sponsorCategories": list(DEFAULT_SPONSOR_CATEGORIES),
+    "sponsorServers": [SPONSOR_SERVER],
     "playbackSpeed": 1.0,
     "skipSilence": False,
     "silenceDb": -32.0,
@@ -64,6 +68,8 @@ class PrefsUpdate(BaseModel):
     danmakuArea: float | None = Field(default=None, ge=0.1, le=1.0)
     autoplay: bool | None = None
     skipSponsor: bool | None = None
+    sponsorCategories: list[str] | None = Field(default=None, max_length=len(SPONSOR_CATEGORIES))
+    sponsorServers: list[str] | None = Field(default=None, max_length=10)
     playbackSpeed: float | None = Field(default=None, ge=0.25, le=4)
     skipSilence: bool | None = None
     silenceDb: float | None = Field(default=None, ge=-80, le=-5)
@@ -76,6 +82,46 @@ class PrefsUpdate(BaseModel):
     asrTranslateTo: str | None = None
     blockKeywords: str | None = None
     blockUploaders: str | None = None
+
+    @field_validator("sponsorCategories")
+    @classmethod
+    def validate_sponsor_categories(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        unknown = sorted(set(value) - set(SPONSOR_CATEGORIES))
+        if unknown:
+            raise ValueError(f"未知的标记过滤类型: {', '.join(unknown)}")
+        return list(dict.fromkeys(value))
+
+    @field_validator("sponsorServers")
+    @classmethod
+    def validate_sponsor_servers(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        endpoints = []
+        seen = set()
+        for raw in value:
+            endpoint = raw.strip().rstrip("/")
+            try:
+                parsed = urlsplit(endpoint)
+                if parsed.port is not None and not 1 <= parsed.port <= 65535:
+                    raise ValueError("端口号无效")
+            except ValueError as exc:
+                raise ValueError("服务器地址格式无效") from exc
+            if (
+                len(endpoint) > 2048
+                or parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or any(char.isspace() for char in endpoint)
+            ):
+                raise ValueError("服务器地址必须是有效的 HTTP 或 HTTPS URL，且不能包含用户名或密码")
+            key = endpoint.casefold()
+            if key not in seen:
+                seen.add(key)
+                endpoints.append(endpoint)
+        return endpoints
 
 
 class CookiePayload(BaseModel):

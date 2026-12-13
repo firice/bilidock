@@ -63,6 +63,7 @@ let lastSaved = 0
 let unmounted = false
 let cancelled = false
 let loadGeneration = 0
+let sponsorLoadGeneration = 0
 
 const prefs = computed(() => store.prefs)
 const qualities = computed(() => (play.value && play.value.qualities) || [])
@@ -78,10 +79,10 @@ const modeLabel = computed(() => {
 const danmakuAvailable = computed(() => danmakuCount.value > 0)
 const sponsorStatus = computed(() => {
   if (!prefs.value.skipSponsor || sponsorState.value === 'idle') return ''
-  if (sponsorState.value === 'loading') return '空降加载中'
-  if (sponsorState.value === 'error') return '空降不可用'
-  if (!sponsorSegments.value.length) return '空降无标注'
-  return `空降 ${sponsorSegments.value.length} 段${sponsorSkipped.value ? ` · 已跳过 ${sponsorSkipped.value}` : ''}`
+  if (sponsorState.value === 'loading') return '标记加载中'
+  if (sponsorState.value === 'error') return '标记服务不可用'
+  if (!sponsorSegments.value.length) return '暂无标记'
+  return `${sponsorSegments.value.length} 个标记片段${sponsorSkipped.value ? ` · 已跳过 ${sponsorSkipped.value}` : ''}`
 })
 
 function bvid() {
@@ -370,7 +371,7 @@ function skipSponsor(time) {
   const hit = sponsorSegments.value.find((seg) => time >= seg.start && time < seg.end - 0.3)
   if (hit && art) {
     art.currentTime = Math.min(hit.end + 0.2, art.duration || hit.end + 0.2)
-    toast('已跳过赞助片段', 'info', 1600)
+    toast('已跳过标记片段', 'info', 1600)
     sponsorSkipped.value += 1
   }
 }
@@ -669,6 +670,7 @@ async function load() {
 }
 
 async function loadSponsor() {
+  const generation = ++sponsorLoadGeneration
   sponsorSegments.value = []
   sponsorSkipped.value = 0
   if (!prefs.value.skipSponsor) {
@@ -678,9 +680,11 @@ async function loadSponsor() {
   sponsorState.value = 'loading'
   try {
     const data = await api.sponsor(bvid())
+    if (generation !== sponsorLoadGeneration || unmounted) return
     sponsorSegments.value = (data.segments || []).filter((seg) => seg.end > seg.start)
     sponsorState.value = 'ready'
   } catch {
+    if (generation !== sponsorLoadGeneration || unmounted) return
     sponsorSegments.value = []
     sponsorSkipped.value = 0
     sponsorState.value = 'error'
@@ -690,6 +694,7 @@ async function loadSponsor() {
 function onRulePref({ key, value }) {
   savePrefs({ [key]: value })
   if (key === 'skipSponsor') {
+    sponsorLoadGeneration += 1
     sponsorSegments.value = []
     sponsorSkipped.value = 0
     sponsorState.value = 'idle'
@@ -916,6 +921,18 @@ onBeforeUnmount(() => {
 })
 
 watch(
+  () => [prefs.value.sponsorCategories, prefs.value.sponsorServers],
+  () => {
+    sponsorLoadGeneration += 1
+    sponsorSegments.value = []
+    sponsorSkipped.value = 0
+    sponsorState.value = 'idle'
+    if (prefs.value.skipSponsor) loadSponsor()
+  },
+  { deep: true }
+)
+
+watch(
   () => [props.detail && props.detail.bvid, props.cid, props.epId, props.bangumi],
   () => {
     if (unmounted) return
@@ -1002,7 +1019,7 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
         <span v-if="danmakuAvailable" class="bar-danmaku">
           <AppIcon name="danmaku" :size="13" /> {{ danmakuCount }}
         </span>
-        <span v-if="sponsorStatus" class="bar-rule" :class="{ active: sponsorState === 'ready' && sponsorSegments.length, error: sponsorState === 'error' }" :title="sponsorState === 'error' ? '空降助手请求失败，播放不会自动跳过' : sponsorStatus">
+        <span v-if="sponsorStatus" class="bar-rule" :class="{ active: sponsorState === 'ready' && sponsorSegments.length, error: sponsorState === 'error' }" :title="sponsorState === 'error' ? '标记服务请求失败，播放不会自动跳过' : sponsorStatus">
           <AppIcon name="cut" :size="13" /> {{ sponsorStatus }}
         </span>
       </div>

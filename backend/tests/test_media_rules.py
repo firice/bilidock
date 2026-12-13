@@ -127,7 +127,7 @@ def test_silence_payload_shape():
 def test_rule_summary_text():
     assert media_rules.rule_summary(0, []) == ""
     text = media_rules.rule_summary(2, [(0, 3), (10, 12)])
-    assert "跳过赞助 2 段" in text and "跳过无声 2 段" in text
+    assert "跳过标记片段 2 段" in text and "跳过无声 2 段" in text
 
 
 async def test_analyse_silence_keeps_event_loop_responsive(monkeypatch, tmp_path):

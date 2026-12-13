@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -482,9 +483,46 @@ async def test_sponsor_segments_normalize_and_filter_upstream_data():
 
     result = await video_service.get_sponsor_segments(client, BV)
     assert client.calls == [
-        {"url": "https://bsb.wuyuan.dev/api/skipSegments", "params": {"videoID": BV}, "wbi": False, "what": "空降助手"}
+        {
+            "url": "https://bsb.wuyuan.dev/api/skipSegments",
+            "params": {
+                "videoID": BV,
+                "categories": json.dumps(video_service.SPONSOR_API_CATEGORIES, separators=(",", ":")),
+            },
+            "wbi": False,
+            "what": "标记服务",
+        }
     ]
     assert result == [{"start": 10.0, "end": 20.0, "category": "sponsor"}]
+
+
+async def test_sponsor_segments_fall_back_after_empty_server_response():
+    primary = "https://primary.example/api/skipSegments"
+    fallback = "https://fallback.example/api/skipSegments"
+    client = (
+        StubClient()
+        .on(primary, {"videoID": BV}, [])
+        .on(
+            fallback,
+            {"videoID": BV},
+            [{"segment": [20, 30], "category": "intro"}],
+        )
+    )
+
+    result = await video_service.get_sponsor_segments(client, BV, servers=[primary, fallback], categories=["intro"])
+
+    assert [call["url"] for call in client.calls] == [primary, fallback]
+    assert all(call["params"]["categories"] == '["intro"]' for call in client.calls)
+    assert result == [{"start": 20.0, "end": 30.0, "category": "intro"}]
+
+
+async def test_sponsor_segments_skip_requests_when_no_category_is_selected():
+    client = StubClient()
+
+    result = await video_service.get_sponsor_segments(client, BV, servers=[video_service.SPONSOR_URL], categories=[])
+
+    assert result == []
+    assert client.calls == []
 
 
 async def test_sponsor_segments_timeout_returns_empty():

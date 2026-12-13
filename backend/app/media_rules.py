@@ -170,7 +170,7 @@ def silence_payload(ranges: list[tuple[float, float]], duration: float = 0.0) ->
 def rule_summary(sponsor: int, silence: list[tuple[float, float]]) -> str:
     parts = []
     if sponsor:
-        parts.append(f"跳过赞助 {sponsor} 段")
+        parts.append(f"跳过标记片段 {sponsor} 段")
     if silence:
         parts.append(f"跳过无声 {len(silence)} 段（{sum(b - a for a, b in silence):.0f}s）")
     return "，".join(parts) if parts else ""

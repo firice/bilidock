@@ -17,6 +17,7 @@ export const icons = {
   user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 21c0-3.9 3.4-7 7.5-7s7.5 3.1 7.5 7"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   chevronLeft: '<path d="M15 18l-6-6 6-6"/>',
   chevronRight: '<path d="M9 6l6 6-6 6"/>',
   chevronDown: '<path d="M6 9l6 6 6-6"/>',

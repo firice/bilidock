@@ -167,15 +167,15 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
             </div>
             <div class="audio-only-row">
               <div class="setting-label">
-                <span>跳过赞助片段</span>
-                <small>空降助手（bsb.wuyuan.dev）规则，自动跳过恰饭段落</small>
+                <span>跳过标记片段</span>
+                <small>标记服务（bsb.wuyuan.dev）规则，自动跳过已标记片段</small>
               </div>
               <button
                 class="switch"
                 type="button"
                 role="switch"
                 :aria-checked="prefs.skipSponsor !== false ? 'true' : 'false'"
-                aria-label="跳过赞助片段"
+                aria-label="跳过标记片段"
                 @click="emit('pref', { key: 'skipSponsor', value: prefs.skipSponsor === false })"
               />
             </div>

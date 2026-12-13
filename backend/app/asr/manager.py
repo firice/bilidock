@@ -60,8 +60,14 @@ class AsrManager:
         from ..bili import video as video_service
         from ..bili.session import bili_session
 
+        prefs = self.store.get("prefs") or {}
         async with bili_session(self.settings, self.store) as client:
-            return await video_service.get_sponsor_segments(client, bvid)
+            return await video_service.get_sponsor_segments(
+                client,
+                bvid,
+                servers=prefs.get("sponsorServers"),
+                categories=prefs.get("sponsorCategories"),
+            )
 
     def _audio_input(self, ctx: JobContext, payload: dict[str, Any]) -> tuple[str, dict[str, str] | None, Path | None]:
         source = payload.get("source") or "bilibili"
@@ -165,7 +171,7 @@ class AsrManager:
             silence_ranges: list[tuple[float, float]] = []
             keep: list[tuple[float, float]] = []
             if skip_sponsor and payload.get("bvid"):
-                ctx.update(stage="获取赞助片段", progress=0.08)
+                ctx.update(stage="获取标记片段", progress=0.08)
                 try:
                     sponsor = asyncio.run(self._fetch_sponsor(payload.get("bvid") or ""))
                 except Exception:

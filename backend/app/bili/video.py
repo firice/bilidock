@@ -66,6 +66,22 @@ PAGELIST_URL = "https://api.bilibili.com/x/player/pagelist"
 SUBTITLE_URL = "https://api.bilibili.com/x/player/wbi/v2"
 VIDEOSHOT_URL = "https://api.bilibili.com/x/player/videoshot"
 SPONSOR_URL = "https://bsb.wuyuan.dev/api/skipSegments"
+SPONSOR_SERVER = SPONSOR_URL
+SPONSOR_CATEGORIES = (
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro",
+    "preview",
+    "filler",
+    "music_offtopic",
+    "poi_highlight",
+    "exclusive_access",
+    "chapter",
+)
+DEFAULT_SPONSOR_CATEGORIES = SPONSOR_CATEGORIES
+SPONSOR_API_CATEGORIES = tuple(category for category in SPONSOR_CATEGORIES if category != "chapter")
 
 
 def _pick_reps(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -835,28 +851,69 @@ async def get_subtitles(
     return out
 
 
-async def get_sponsor_segments(client: BiliClient, bvid: str) -> list[dict[str, Any]]:
+async def get_sponsor_segments(
+    client: BiliClient,
+    bvid: str,
+    *,
+    servers: list[str] | None = None,
+    categories: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    configured_servers = [SPONSOR_URL] if servers is None else servers
+    endpoints = [str(url).strip().rstrip("/") for url in configured_servers if str(url).strip()][:10]
+    if not endpoints:
+        return []
+    requested_categories = list(dict.fromkeys(categories if categories is not None else DEFAULT_SPONSOR_CATEGORIES))
+    if not requested_categories:
+        return []
+    allowed_categories = set(requested_categories)
+
+    async def fetch_from_servers() -> list[dict[str, Any]]:
+        for endpoint in endpoints:
+            server_categories = requested_categories
+            if endpoint.casefold() == SPONSOR_URL.casefold():
+                server_categories = [
+                    category for category in requested_categories if category in SPONSOR_API_CATEGORIES
+                ]
+            if not server_categories:
+                continue
+            try:
+                payload = await asyncio.wait_for(
+                    client.get_json(
+                        endpoint,
+                        params={
+                            "videoID": bvid,
+                            "categories": json.dumps(server_categories, separators=(",", ":")),
+                        },
+                        what="标记服务",
+                    ),
+                    timeout=4.0,
+                )
+            except Exception:
+                continue
+            if not isinstance(payload, list):
+                continue
+            out = []
+            for seg in payload[:100]:
+                if not isinstance(seg, dict):
+                    continue
+                segment = seg.get("segment") or []
+                if len(segment) != 2:
+                    continue
+                try:
+                    start, end = float(segment[0]), float(segment[1])
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                    continue
+                category = str(seg.get("category") or "sponsor")[:80]
+                if allowed_categories is not None and category not in allowed_categories:
+                    continue
+                out.append({"start": start, "end": end, "category": category})
+            if out:
+                return out
+        return []
+
     try:
-        payload = await asyncio.wait_for(
-            client.get_json(SPONSOR_URL, params={"videoID": bvid}, what="空降助手"),
-            timeout=5.0,
-        )
+        return await asyncio.wait_for(fetch_from_servers(), timeout=8.0)
     except Exception:
         return []
-    if not isinstance(payload, list):
-        return []
-    out = []
-    for seg in payload[:100]:
-        if not isinstance(seg, dict):
-            continue
-        segment = seg.get("segment") or []
-        if len(segment) != 2:
-            continue
-        try:
-            start, end = float(segment[0]), float(segment[1])
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
-            continue
-        out.append({"start": start, "end": end, "category": str(seg.get("category") or "sponsor")[:80]})
-    return out

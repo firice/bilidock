@@ -22,6 +22,8 @@ export const DEFAULT_PREFS = {
   danmakuArea: 0.5,
   autoplay: true,
   skipSponsor: true,
+  sponsorCategories: ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'preview', 'filler', 'music_offtopic', 'poi_highlight', 'exclusive_access', 'chapter'],
+  sponsorServers: ['https://bsb.wuyuan.dev/api/skipSegments'],
   playbackSpeed: 1,
   skipSilence: false,
   silenceDb: -32,

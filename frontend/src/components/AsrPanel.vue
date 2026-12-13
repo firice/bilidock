@@ -368,7 +368,7 @@ onMounted(loadTranslateModels)
       <div class="asr-rules">
         <label class="checkbox">
           <input v-model="form.skipSponsor" type="checkbox" :disabled="running" />
-          转写时跳过赞助片段
+          转写时跳过标记片段
         </label>
         <label class="checkbox">
           <input v-model="form.skipSilence" type="checkbox" :disabled="running" />

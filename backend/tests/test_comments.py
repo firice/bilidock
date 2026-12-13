@@ -239,13 +239,34 @@ class TestResultShape:
         assert len(result["items"]) == 3
 
     async def test_nested_replies_are_included_before_flagging_comment_cap(self):
-        replies = [make_comment(rpid) for rpid in (1, 2, 3)]
-        replies[0]["rcount"] = 9
+        replies = [make_comment(rpid) for rpid in (1, 2)]
+        replies[0]["rcount"] = 4
+        replies[1]["rcount"] = 6
         client = RecordingClient({"0": make_payload(next_cursor=0, is_end=True, replies=replies, total=12)})
 
         result = await comments_service.get_comments(client, 80433022)
 
         assert result["limited"] is False
+
+    async def test_total_reply_count_is_subtracted_before_comparing_visible_comments(self):
+        top = make_comment(900)
+        replies = [make_comment(1)]
+        payload = make_payload(next_cursor=0, is_end=True, replies=replies, top=[top], total=12)
+        payload["data"]["cursor"]["reply_count"] = 10
+        client = RecordingClient({"0": payload})
+
+        result = await comments_service.get_comments(client, 80433022)
+
+        assert result["limited"] is False
+        assert result["totalReplies"] == 10
+
+    async def test_limited_top_level_comment_count_is_still_flagged_without_low_count_gate(self):
+        replies = [make_comment(rpid) for rpid in range(1, 6)]
+        client = RecordingClient({"0": make_payload(next_cursor=0, is_end=True, replies=replies, total=100)})
+
+        result = await comments_service.get_comments(client, 80433022)
+
+        assert result["limited"] is True
 
     async def test_logged_in_is_never_limited(self):
         client = RecordingClient(

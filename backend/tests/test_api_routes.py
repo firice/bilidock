@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from app.media_token import image_proxied
+from app.routers import bili_api
 
 
 async def test_bili_routes_reject_invalid_playlist_and_empty_search(api: httpx.AsyncClient):
@@ -52,6 +53,20 @@ async def test_settings_defaults(api: httpx.AsyncClient):
     assert body["loggedIn"] is False
     assert body["prefs"]["quality"] == 120
     assert body["prefs"]["danmaku"] is True
+    assert body["prefs"]["sponsorCategories"] == [
+        "sponsor",
+        "selfpromo",
+        "interaction",
+        "intro",
+        "outro",
+        "preview",
+        "filler",
+        "music_offtopic",
+        "poi_highlight",
+        "exclusive_access",
+        "chapter",
+    ]
+    assert body["prefs"]["sponsorServers"] == ["https://bsb.wuyuan.dev/api/skipSegments"]
     assert "languages" in body["asr"]
 
 
@@ -73,6 +88,69 @@ async def test_settings_rejects_out_of_range_quality(api: httpx.AsyncClient):
     response = await api.put("/api/settings", json={"quality": 9999})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation"
+
+
+async def test_settings_save_sponsor_categories_and_servers(api: httpx.AsyncClient):
+    response = await api.put(
+        "/api/settings",
+        json={
+            "sponsorCategories": ["intro", "sponsor", "intro"],
+            "sponsorServers": [
+                "https://backup.example/api/skipSegments/",
+                "https://primary.example/api/skipSegments",
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    prefs = response.json()["prefs"]
+    assert prefs["sponsorCategories"] == ["intro", "sponsor"]
+    assert prefs["sponsorServers"] == [
+        "https://backup.example/api/skipSegments",
+        "https://primary.example/api/skipSegments",
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"sponsorCategories": ["unknown"]},
+        {"sponsorServers": ["ftp://sponsor.example/api/skipSegments"]},
+        {"sponsorServers": ["https://user:secret@sponsor.example/api/skipSegments"]},
+        {"sponsorServers": ["https://sponsor.example:invalid/api/skipSegments"]},
+    ],
+)
+async def test_settings_reject_invalid_sponsor_options(api: httpx.AsyncClient, payload: dict):
+    response = await api.put("/api/settings", json=payload)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation"
+
+
+async def test_video_sponsor_route_uses_saved_preferences(api: httpx.AsyncClient, monkeypatch):
+    captured = {}
+
+    async def fake_segments(client, bvid, *, servers, categories):
+        captured.update(bvid=bvid, servers=servers, categories=categories)
+        return []
+
+    monkeypatch.setattr(bili_api.video_service, "get_sponsor_segments", fake_segments)
+    await api.put(
+        "/api/settings",
+        json={
+            "sponsorCategories": ["intro"],
+            "sponsorServers": ["https://mirror.example/api/skipSegments"],
+        },
+    )
+
+    response = await api.get("/api/video/BV1xx411c7mD/sponsor")
+
+    assert response.status_code == 200
+    assert captured == {
+        "bvid": "BV1xx411c7mD",
+        "servers": ["https://mirror.example/api/skipSegments"],
+        "categories": ["intro"],
+    }
 
 
 async def test_history_roundtrip(api: httpx.AsyncClient):

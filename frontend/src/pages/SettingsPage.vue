@@ -18,6 +18,21 @@ const user = computed(() => store.user)
 const health = computed(() => store.health || {})
 const asrMeta = computed(() => (store.settings && store.settings.asr) || {})
 const prefs = computed(() => store.prefs)
+const sponsorCategories = [
+  { key: 'sponsor', label: '推广内容' },
+  { key: 'selfpromo', label: '自我推广' },
+  { key: 'interaction', label: '互动提醒' },
+  { key: 'intro', label: '片头' },
+  { key: 'outro', label: '片尾' },
+  { key: 'preview', label: '预览 / 精华片段' },
+  { key: 'filler', label: '填充内容' },
+  { key: 'music_offtopic', label: '离题音乐' },
+  { key: 'poi_highlight', label: '精彩片段' },
+  { key: 'exclusive_access', label: '独家内容' },
+  { key: 'chapter', label: '章节' }
+]
+const sponsorServerInput = ref('')
+const sponsorServerError = ref('')
 
 const qualityChoices = QUALITY_CHOICES
 const languages = computed(() => asrMeta.value.languages || [])
@@ -68,6 +83,46 @@ async function doLogout() {
 
 function update(patch) {
   savePrefs(patch, { silent: true })
+}
+
+function toggleSponsorCategory(key) {
+  const selected = prefs.value.sponsorCategories || []
+  const next = selected.includes(key) ? selected.filter((item) => item !== key) : [...selected, key]
+  update({ sponsorCategories: next })
+}
+
+function addSponsorServer() {
+  const endpoint = sponsorServerInput.value.trim().replace(/\/+$/, '')
+  if (!/^https?:\/\/[^\s]+$/i.test(endpoint)) {
+    sponsorServerError.value = '请输入完整的 HTTP 或 HTTPS 地址'
+    return
+  }
+  const current = prefs.value.sponsorServers || []
+  if (current.some((item) => item.toLowerCase() === endpoint.toLowerCase())) {
+    sponsorServerError.value = '这个服务器地址已经在列表中'
+    return
+  }
+  if (current.length >= 10) {
+    sponsorServerError.value = '最多管理 10 个服务器地址'
+    return
+  }
+  sponsorServerError.value = ''
+  sponsorServerInput.value = ''
+  update({ sponsorServers: [...current, endpoint] })
+}
+
+function moveSponsorServer(index, direction) {
+  const next = [...(prefs.value.sponsorServers || [])]
+  const target = index + direction
+  if (target < 0 || target >= next.length) return
+  ;[next[index], next[target]] = [next[target], next[index]]
+  update({ sponsorServers: next })
+}
+
+function removeSponsorServer(index) {
+  const next = [...(prefs.value.sponsorServers || [])]
+  next.splice(index, 1)
+  update({ sponsorServers: next })
 }
 
 async function copy(text, label) {
@@ -291,10 +346,64 @@ onMounted(() => {
       </div>
       <div class="switch-row">
         <div>
-          <strong>空降助手</strong>
-          <small>自动跳过赞助片段（bsb.wuyuan.dev），转写时也可跳过</small>
+          <strong>跳过标记片段</strong>
+          <small>自动跳过所选类型的片段，转写时也可跳过</small>
         </div>
         <button class="switch" role="switch" :aria-checked="String(prefs.skipSponsor !== false)" @click="update({ skipSponsor: prefs.skipSponsor === false })" />
+      </div>
+      <div class="sponsor-settings">
+        <div class="sponsor-settings-head">
+          <strong>自动跳过类型</strong>
+          <small>{{ (prefs.sponsorCategories || []).length }} / {{ sponsorCategories.length }} 项</small>
+        </div>
+        <div class="sponsor-category-grid">
+          <label v-for="item in sponsorCategories" :key="item.key" class="sponsor-category">
+            <input
+              type="checkbox"
+              :checked="(prefs.sponsorCategories || []).includes(item.key)"
+              @change="toggleSponsorCategory(item.key)"
+            />
+            <span>{{ item.label }}</span>
+          </label>
+        </div>
+        <p class="hint sponsor-hint">留空时不会自动跳过任何类别。</p>
+
+        <div class="sponsor-server-head">
+          <div>
+            <strong>标记服务器</strong>
+            <small>按列表顺序尝试；前一个不可用时自动使用下一个</small>
+          </div>
+          <span class="badge">{{ (prefs.sponsorServers || []).length }} / 10</span>
+        </div>
+        <div v-if="(prefs.sponsorServers || []).length" class="sponsor-server-list">
+          <div v-for="(server, index) in prefs.sponsorServers" :key="server" class="sponsor-server-row">
+            <span class="sponsor-server-priority">{{ index + 1 }}</span>
+            <code>{{ server }}</code>
+            <button class="btn-icon" type="button" :disabled="index === 0" :aria-label="'上移服务器 ' + (index + 1)" title="上移，提高优先级" @click="moveSponsorServer(index, -1)">
+              <AppIcon name="chevronUp" :size="15" />
+            </button>
+            <button class="btn-icon" type="button" :disabled="index === prefs.sponsorServers.length - 1" :aria-label="'下移服务器 ' + (index + 1)" title="下移，降低优先级" @click="moveSponsorServer(index, 1)">
+              <AppIcon name="chevronDown" :size="15" />
+            </button>
+            <button class="btn-icon danger" type="button" :aria-label="'删除服务器 ' + (index + 1)" title="删除服务器" @click="removeSponsorServer(index)">
+              <AppIcon name="close" :size="15" />
+            </button>
+          </div>
+        </div>
+        <p v-else class="hint sponsor-hint">服务器列表为空，当前不会自动跳过标记片段。</p>
+        <form class="sponsor-server-add" @submit.prevent="addSponsorServer">
+          <input
+            v-model="sponsorServerInput"
+            class="input"
+            type="url"
+            placeholder="https://example.com/api/skipSegments"
+            aria-label="添加标记服务器地址"
+          />
+          <button class="btn btn-sm" type="submit" :disabled="(prefs.sponsorServers || []).length >= 10">
+            <AppIcon name="plus" :size="14" />添加服务器
+          </button>
+        </form>
+        <p v-if="sponsorServerError" class="error-text sponsor-error">{{ sponsorServerError }}</p>
       </div>
       <div class="switch-row">
         <div>
@@ -323,7 +432,7 @@ onMounted(() => {
           <input
             class="input"
             :value="prefs.blockKeywords"
-            placeholder="例如：广告, 带货, 切片"
+            placeholder="例如：推广, 带货, 切片"
             @change="update({ blockKeywords: $event.target.value })"
           />
         </label>
@@ -584,6 +693,118 @@ onMounted(() => {
   font-size: var(--fs-caption);
 }
 
+.sponsor-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 0 16px;
+  border-top: 1px solid var(--separator);
+}
+.sponsor-settings-head,
+.sponsor-server-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sponsor-settings-head strong,
+.sponsor-server-head strong {
+  font-size: var(--fs-body);
+  font-weight: 550;
+}
+.sponsor-settings-head small,
+.sponsor-server-head small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: var(--fs-caption);
+}
+.sponsor-category-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.sponsor-category {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-2);
+  font-size: var(--fs-footnote);
+  cursor: pointer;
+}
+.sponsor-category:has(input:checked) {
+  border-color: rgba(0, 174, 236, 0.42);
+  background: rgba(0, 174, 236, 0.08);
+  color: var(--text);
+}
+.sponsor-category input {
+  accent-color: var(--blue);
+}
+.sponsor-hint {
+  margin: 0;
+}
+.sponsor-server-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sponsor-server-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: rgba(118, 118, 128, 0.08);
+}
+.sponsor-server-priority {
+  display: grid;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--bg-soft);
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.sponsor-server-row code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.sponsor-server-row .btn-icon {
+  flex: none;
+  width: 30px;
+  height: 30px;
+}
+.sponsor-server-row .btn-icon:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.sponsor-server-row .btn-icon.danger {
+  color: var(--red);
+}
+.sponsor-server-add {
+  display: flex;
+  gap: 8px;
+}
+.sponsor-server-add .input {
+  flex: 1;
+  min-width: 0;
+}
+.sponsor-error {
+  margin: -4px 0 0;
+}
+
 .storage-meta {
   display: flex;
   flex-wrap: wrap;
@@ -727,6 +948,10 @@ onMounted(() => {
   }
   .info-list {
     grid-template-columns: 80px minmax(0, 1fr);
+  }
+  .sponsor-server-add {
+    align-items: stretch;
+    flex-direction: column;
   }
 }
 </style>

@@ -436,7 +436,15 @@ async def video_shot(request: Request, bvid: str):
 @router.get("/video/{bvid}/sponsor")
 async def video_sponsor(request: Request, bvid: str):
     bvid = video_service.parse_bvid(bvid)
-    return {"segments": await video_service.get_sponsor_segments(_bili(request), bvid)}
+    prefs = _store(request).get("prefs") or {}
+    return {
+        "segments": await video_service.get_sponsor_segments(
+            _bili(request),
+            bvid,
+            servers=prefs.get("sponsorServers"),
+            categories=prefs.get("sponsorCategories"),
+        )
+    }
 
 
 @router.get("/video/{bvid}/silence", description="检测无声片段，播放器据此跳过静音（结果按 cid 缓存）。")

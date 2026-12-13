@@ -29,7 +29,7 @@ async def test_get_json_accepts_top_level_array(tmp_path):
         result = await client.get_json(
             "https://bsb.wuyuan.dev/api/skipSegments",
             params={"videoID": "BV11Su86XEuP"},
-            what="空降助手",
+            what="标记服务",
         )
         assert result == [{"segment": [159.401, 168.97], "category": "sponsor"}]
     finally:
