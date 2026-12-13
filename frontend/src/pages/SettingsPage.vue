@@ -292,7 +292,7 @@ onMounted(() => {
       <div class="switch-row">
         <div>
           <strong>空降助手</strong>
-          <small>自动跳过赞助片段（bsbsb.top），转写时也可跳过</small>
+          <small>自动跳过赞助片段（bsb.wuyuan.dev），转写时也可跳过</small>
         </div>
         <button class="switch" role="switch" :aria-checked="String(prefs.skipSponsor !== false)" @click="update({ skipSponsor: prefs.skipSponsor === false })" />
       </div>

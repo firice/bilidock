@@ -467,18 +467,23 @@ async def test_formats_exposes_progressive_single_file(app, api):
 
 
 async def test_sponsor_segments_normalize_and_filter_upstream_data():
-    class SponsorClient:
-        async def get_json(self, *args, **kwargs):
-            return [
-                {"segment": [10, 20], "category": "sponsor"},
-                {"segment": [20, 20], "category": "empty"},
-                {"segment": [-1, 4], "category": "negative"},
-                {"segment": ["bad", 8], "category": "bad"},
-                {"segment": [30, float("inf")], "category": "infinite"},
-                "invalid",
-            ]
+    client = StubClient().on(
+        video_service.SPONSOR_URL,
+        {"videoID": BV},
+        [
+            {"segment": [10, 20], "category": "sponsor"},
+            {"segment": [20, 20], "category": "empty"},
+            {"segment": [-1, 4], "category": "negative"},
+            {"segment": ["bad", 8], "category": "bad"},
+            {"segment": [30, float("inf")], "category": "infinite"},
+            "invalid",
+        ],
+    )
 
-    result = await video_service.get_sponsor_segments(SponsorClient(), BV)
+    result = await video_service.get_sponsor_segments(client, BV)
+    assert client.calls == [
+        {"url": "https://bsb.wuyuan.dev/api/skipSegments", "params": {"videoID": BV}, "wbi": False, "what": "空降助手"}
+    ]
     assert result == [{"start": 10.0, "end": 20.0, "category": "sponsor"}]
 
 

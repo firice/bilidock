@@ -415,7 +415,7 @@ class BiliClient:
             "sign": data.get("sign"),
         }
 
-    def _parse_json(self, resp: httpx.Response, what: str) -> dict[str, Any]:
+    def _parse_json(self, resp: httpx.Response, what: str) -> Any:
         content_type = resp.headers.get("content-type", "")
         if resp.status_code == 412:
             raise RiskControlError()
@@ -454,7 +454,7 @@ class BiliClient:
         allow_login_required: bool = False,
         what: str = "请求",
         retry_risk: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | list[Any]:
         if need_login and not self.logged_in:
             raise LoginRequiredError()
         if not self._defaults:
@@ -472,6 +472,10 @@ class BiliClient:
                     await self._refresh_device(force=True)
                     continue
                 raise
+            if isinstance(payload, list):
+                return payload
+            if not isinstance(payload, dict):
+                raise UpstreamError(f"{what}返回了无法处理的 JSON 响应")
             try:
                 self._raise_for_code(payload, what, allow_login_required=allow_login_required)
             except RiskControlError:

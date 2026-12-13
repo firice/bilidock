@@ -42,6 +42,8 @@ const timeLabel = ref('00:00')
 const durationLabel = ref('00:00')
 const repeatCurrent = ref(typeof window !== 'undefined' && window.localStorage.getItem('bilidock.loop-current') === 'true')
 const sponsorSegments = ref([])
+const sponsorState = ref('idle')
+const sponsorSkipped = ref(0)
 const silenceSegments = ref([])
 const silenceLoading = ref(false)
 const subtitleKey = ref(props.activeSubtitle || '')
@@ -74,6 +76,13 @@ const modeLabel = computed(() => {
   return '单流直连'
 })
 const danmakuAvailable = computed(() => danmakuCount.value > 0)
+const sponsorStatus = computed(() => {
+  if (!prefs.value.skipSponsor || sponsorState.value === 'idle') return ''
+  if (sponsorState.value === 'loading') return '空降加载中'
+  if (sponsorState.value === 'error') return '空降不可用'
+  if (!sponsorSegments.value.length) return '空降无标注'
+  return `空降 ${sponsorSegments.value.length} 段${sponsorSkipped.value ? ` · 已跳过 ${sponsorSkipped.value}` : ''}`
+})
 
 function bvid() {
   return props.detail.bvid
@@ -362,6 +371,7 @@ function skipSponsor(time) {
   if (hit && art) {
     art.currentTime = Math.min(hit.end + 0.2, art.duration || hit.end + 0.2)
     toast('已跳过赞助片段', 'info', 1600)
+    sponsorSkipped.value += 1
   }
 }
 
@@ -659,12 +669,21 @@ async function load() {
 }
 
 async function loadSponsor() {
-  if (!prefs.value.skipSponsor) return
+  sponsorSegments.value = []
+  sponsorSkipped.value = 0
+  if (!prefs.value.skipSponsor) {
+    sponsorState.value = 'idle'
+    return
+  }
+  sponsorState.value = 'loading'
   try {
     const data = await api.sponsor(bvid())
     sponsorSegments.value = (data.segments || []).filter((seg) => seg.end > seg.start)
+    sponsorState.value = 'ready'
   } catch {
     sponsorSegments.value = []
+    sponsorSkipped.value = 0
+    sponsorState.value = 'error'
   }
 }
 
@@ -672,6 +691,8 @@ function onRulePref({ key, value }) {
   savePrefs({ [key]: value })
   if (key === 'skipSponsor') {
     sponsorSegments.value = []
+    sponsorSkipped.value = 0
+    sponsorState.value = 'idle'
     if (value) loadSponsor()
   }
   if (key === 'skipSilence') {
@@ -981,6 +1002,9 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
         <span v-if="danmakuAvailable" class="bar-danmaku">
           <AppIcon name="danmaku" :size="13" /> {{ danmakuCount }}
         </span>
+        <span v-if="sponsorStatus" class="bar-rule" :class="{ active: sponsorState === 'ready' && sponsorSegments.length, error: sponsorState === 'error' }" :title="sponsorState === 'error' ? '空降助手请求失败，播放不会自动跳过' : sponsorStatus">
+          <AppIcon name="cut" :size="13" /> {{ sponsorStatus }}
+        </span>
       </div>
       <div class="bar-right">
         <div class="speed-wrap">
@@ -1268,6 +1292,20 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+.bar-rule {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-weak);
+  white-space: nowrap;
+}
+.bar-rule.active {
+  color: #86efac;
+}
+.bar-rule.error {
+  color: #fca5a5;
 }
 .mode-tag {
   padding: 2px 8px;

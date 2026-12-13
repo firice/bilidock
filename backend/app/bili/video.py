@@ -65,7 +65,7 @@ RELATED_URL = "https://api.bilibili.com/x/web-interface/archive/related"
 PAGELIST_URL = "https://api.bilibili.com/x/player/pagelist"
 SUBTITLE_URL = "https://api.bilibili.com/x/player/wbi/v2"
 VIDEOSHOT_URL = "https://api.bilibili.com/x/player/videoshot"
-SPONSOR_URL = "https://bsbsb.top/api/skipSegments"
+SPONSOR_URL = "https://bsb.wuyuan.dev/api/skipSegments"
 
 
 def _pick_reps(videos: list[dict[str, Any]]) -> list[dict[str, Any]]:

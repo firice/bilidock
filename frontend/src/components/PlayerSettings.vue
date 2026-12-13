@@ -168,7 +168,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
             <div class="audio-only-row">
               <div class="setting-label">
                 <span>跳过赞助片段</span>
-                <small>空降助手（bsbsb.top）规则，自动跳过恰饭段落</small>
+                <small>空降助手（bsb.wuyuan.dev）规则，自动跳过恰饭段落</small>
               </div>
               <button
                 class="switch"
