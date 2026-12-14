@@ -93,8 +93,23 @@ def test_compose_exposes_the_host_port():
     mapping = ports[0] if isinstance(ports, list) else ports
     assert ":8080" in mapping, f"容器端口应为 8080: {mapping}"
     assert service["image"]
-    assert service["volumes"] == ["./data:/data"]
+    assert service["volumes"] == ["./data:${BILIDOCK_DATA_DIR:-/data}"]
     assert service["healthcheck"]["test"][-1].endswith("/api/health")
+    for key in (
+        "BILIDOCK_ASR_LANGUAGE",
+        "BILIDOCK_ASR_WORKERS",
+        "BILIDOCK_ASR_MAX_UPLOAD_MB",
+        "BILIDOCK_ASR_KEEP_AUDIO",
+        "BILIDOCK_ASR_COMPUTE_TYPE",
+        "BILIDOCK_OPENAI_ASR_MODEL",
+        "BILIDOCK_OPENAI_CHAT_MODEL",
+        "BILIDOCK_OPENAI_TIMEOUT",
+        "BILIDOCK_TRANSLATE_API_BASE",
+        "BILIDOCK_TRANSLATE_API_KEY",
+        "BILIDOCK_TRANSLATE_MODEL",
+        "BILIDOCK_TRANSLATE_TIMEOUT",
+    ):
+        assert key in service["environment"]
     assert service["environment"]["BILIDOCK_XFYUN_APP_ID"] == "${BILIDOCK_XFYUN_APP_ID:-100IME}"
     assert service["environment"]["BILIDOCK_XFYUN_API_KEY"].startswith("${BILIDOCK_XFYUN_API_KEY:-")
     assert service["environment"]["BILIDOCK_XFYUN_API_SECRET"].startswith("${BILIDOCK_XFYUN_API_SECRET:-")

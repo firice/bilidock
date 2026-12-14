@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from app.asr import llm
+from app.asr import llm, translate_providers
+from app.asr.urls import normalize_openai_base_url
+from app.routers import asr_api
+from app.routers.asr_api import _trim
 
 
 def _settings(**kw):
@@ -54,6 +57,28 @@ def test_models_from_payload_keeps_all_when_nothing_matches():
     assert [m["id"] for m in models] == ["Brand-New-Model-7B"]
 
 
+def test_models_from_payload_can_keep_non_translation_models():
+    payload = {"data": [{"id": "chat-model"}, {"id": "Index-Translate-2B"}]}
+    models = llm._models_from_payload(payload, only_translated=False)
+    assert {m["id"] for m in models} == {"chat-model", "Index-Translate-2B"}
+
+
+def test_normalize_openai_base_url_adds_v1_once():
+    assert normalize_openai_base_url("https://api.example.com") == "https://api.example.com/v1"
+    assert normalize_openai_base_url("https://api.example.com/v1/") == "https://api.example.com/v1"
+    assert normalize_openai_base_url("https://api.example.com/api/paas/v4") == "https://api.example.com/api/paas/v4"
+
+
+def test_index_provider_ignores_stale_openai_translation_base():
+    settings = _settings(translate_provider="bilibili", translate_api_base="https://old.example.com/v1")
+    assert llm._base_of(settings) == llm.INDEX_BASE
+
+
+def test_openai_translation_provider_uses_its_own_base():
+    settings = _settings(translate_provider="openai", translate_api_base="https://translate.example.com")
+    assert llm._base_of(settings) == "https://translate.example.com/v1"
+
+
 def test_new_upstream_model_is_used_automatically():
     payload = {"data": [{"id": "Index-Translate-4B"}, {"id": "Index-Translate-35B-A3B"}]}
     models = llm._models_from_payload(payload)
@@ -86,6 +111,173 @@ def test_strip_think():
     assert llm.strip_think("<think>hmm</think>译文") == "译文"
     assert llm.strip_think("  <think>xxx</think>  hello ") == "hello"
     assert llm.strip_think("plain") == "plain"
+
+
+async def test_summary_fallback_does_not_reuse_translation_model(monkeypatch):
+    settings = _settings(translate_model="Index-Translate-35B-A3B")
+    calls = {}
+
+    async def fake_index_chat(settings, prompt, *, model=None, prefer_translation_model=True, **kwargs):
+        calls["model"] = model
+        calls["prefer_translation_model"] = prefer_translation_model
+        return "response", "Index-Translate-2B"
+
+    monkeypatch.setattr(llm, "index_chat", fake_index_chat)
+    used = []
+    response = await llm.chat(
+        settings,
+        [{"role": "user", "content": "summarize"}],
+        model="gpt-4o-mini",
+        on_model=used.append,
+    )
+
+    assert response == "response"
+    assert calls["model"] is None
+    assert calls["prefer_translation_model"] is False
+    assert used == ["Index-Translate-2B"]
+
+
+async def test_summary_uses_dedicated_chat_model_when_translation_key_is_used(monkeypatch):
+    settings = _settings(
+        translate_provider="openai",
+        translate_api_base="https://translate.example.com/v1",
+        translate_api_key="translate-key",
+        translate_model="translation-model",
+        openai_chat_model="summary-model",
+    )
+    calls = {}
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            calls.update(url=url, headers=headers, payload=json)
+            return Response()
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kwargs: Client())
+    used = []
+    response = await llm.chat(
+        settings,
+        [{"role": "user", "content": "summarize"}],
+        model=settings.openai_chat_model,
+        on_model=used.append,
+    )
+
+    assert response == "ok"
+    assert calls["url"] == "https://translate.example.com/v1/chat/completions"
+    assert calls["headers"]["Authorization"] == "Bearer translate-key"
+    assert calls["payload"]["model"] == "summary-model"
+    assert calls["payload"]["model"] != settings.translate_model
+    assert used == ["summary-model"]
+
+
+async def test_openai_translation_requires_independent_model():
+    settings = _settings(translate_provider="openai", translate_model="")
+    try:
+        await llm.translate_segments(settings, [llm.Segment(start=0, end=1, text="source")], "zh")
+    except llm.LlmError as exc:
+        assert str(exc) == "未配置翻译模型 ID"
+    else:
+        raise AssertionError("OpenAI translation must not reuse the summary model")
+
+
+async def test_translation_uses_dedicated_openai_config_when_summary_key_exists(monkeypatch):
+    settings = _settings(
+        translate_provider="openai",
+        openai_api_key="summary-key",
+        openai_base_url="https://summary.example.com/v1",
+        openai_chat_model="summary-model",
+        translate_api_key="translation-key",
+        translate_api_base="https://translate.example.com/v1",
+        translate_model="translation-model",
+    )
+    calls = {}
+
+    async def fake_chat(settings, messages, **kwargs):
+        calls.update(kwargs)
+        return json.dumps(["译文"])
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    segments = [llm.Segment(start=0, end=1, text="source")]
+    translated = await llm.translate_segments(settings, segments, "zh")
+
+    assert translated[0].text == "译文"
+    assert calls["model"] == "translation-model"
+    assert calls["use_translation_config"] is True
+
+
+async def test_translation_openai_config_falls_back_to_main_key_when_dedicated_key_blank(monkeypatch):
+    settings = _settings(
+        translate_provider="openai",
+        openai_api_key="summary-key",
+        openai_base_url="https://summary.example.com/v1",
+        translate_api_key="",
+        translate_api_base="",
+        translate_model="translation-model",
+    )
+    calls = {}
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": json.dumps(["译文"])}}]}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            calls.update(url=url, headers=headers, payload=json)
+            return Response()
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **_kwargs: Client())
+    translated = await llm.translate_segments(
+        settings,
+        [llm.Segment(start=0, end=1, text="source")],
+        "zh",
+    )
+
+    assert translated[0].text == "译文"
+    assert calls["url"] == "https://summary.example.com/v1/chat/completions"
+    assert calls["headers"]["Authorization"] == "Bearer summary-key"
+
+
+async def test_summary_reports_selected_model_when_request_fails(monkeypatch):
+    async def fake_chat(settings, messages, *, on_model=None, **_kwargs):
+        if on_model:
+            on_model("summary-model")
+        raise llm.LlmError("request failed")
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    used = []
+    try:
+        await llm.summarize(
+            _settings(),
+            [llm.Segment(start=0, end=1, text="content")],
+            on_model=used.append,
+        )
+    except llm.LlmError as exc:
+        assert str(exc) == "request failed"
+    else:
+        raise AssertionError("Expected summary request to fail")
+
+    assert used == ["summary-model"]
 
 
 def test_build_translate_prompt_targets_language():
@@ -142,8 +334,37 @@ async def test_translate_segments_index_mode(monkeypatch):
     assert [s.text for s in out] == ["HI", "YO"]
 
 
+async def test_direct_provider_uses_configured_timeout(monkeypatch):
+    settings = _settings(translate_provider="microsoft", translate_timeout=42.0)
+    calls = {}
+
+    class Client:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    async def fake_translate(client, provider, texts, source, target, *, timeout, **_kwargs):
+        calls.update(provider=provider, client_timeout=client.timeout, request_timeout=timeout)
+        return ["translated"]
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kwargs: Client(**kwargs))
+    monkeypatch.setattr(translate_providers, "translate", fake_translate)
+    out = await llm.translate_segments(settings, [llm.Segment(start=0, end=1, text="source")], "en")
+
+    assert out[0].text == "translated"
+    assert calls["provider"] == "microsoft"
+    assert calls["request_timeout"] is calls["client_timeout"]
+    assert calls["request_timeout"].connect == 15.0
+    assert calls["request_timeout"].read == 42.0
+
+
 async def test_translate_segments_openai_provider_requires_key(monkeypatch):
-    settings = _settings(translate_provider="openai", openai_api_key="")
+    settings = _settings(translate_provider="openai", openai_api_key="", translate_model="translation-model")
 
     async def fake_chat(*args, **kwargs):
         raise llm.LlmError("未配置")
@@ -175,3 +396,121 @@ async def test_translate_models_endpoint(app, api, monkeypatch):
     assert [m["id"] for m in body["models"]][-1] == "Index-Translate-35B-A3B"
     assert body["auto"]["model"]
     assert "auto" in body["selected"]
+
+
+async def test_openai_translate_models_endpoint_uses_translation_model(api, monkeypatch):
+    settings = _settings(
+        translate_provider="openai",
+        translate_api_base="https://translate.example.com/v1",
+        translate_model="translation-model",
+        openai_chat_model="summary-model",
+    )
+    monkeypatch.setattr(asr_api, "_settings", lambda _request: settings)
+
+    response = await api.get("/api/asr/translate/models")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["base"] == "https://translate.example.com/v1"
+    assert [model["id"] for model in body["models"]] == ["translation-model"]
+    assert body["selected"] == "translation-model"
+    assert body["models"][0]["id"] != settings.openai_chat_model
+
+
+async def test_list_openai_models_uses_normalized_url_and_bearer(monkeypatch):
+    calls = {}
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "provider/chat-model"}, {"id": "whisper-1"}]}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, url, headers):
+            calls.update(url=url, headers=headers)
+            return Response()
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **_kwargs: Client())
+    listing = await llm.list_openai_models(
+        _settings(openai_base_url="https://gateway.example.com"),
+        force=True,
+        api_key="sk-test",
+    )
+    assert calls["url"] == "https://gateway.example.com/v1/models"
+    assert calls["headers"]["Authorization"] == "Bearer sk-test"
+    assert [item["id"] for item in listing["models"]] == ["provider/chat-model", "whisper-1"]
+
+
+async def test_openai_model_cache_is_scoped_to_api_key(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, token):
+            self.token = token
+
+        def json(self):
+            return {"data": [{"id": f"model-for-{self.token}"}]}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, url, *, headers):
+            token = headers["Authorization"].removeprefix("Bearer ")
+            calls.append(token)
+            return Response(token)
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **_kwargs: Client())
+    first = await llm.list_openai_models(_settings(), force=True, base_url="https://cache.example.com", api_key="key-a")
+    second = await llm.list_openai_models(
+        _settings(), force=False, base_url="https://cache.example.com", api_key="key-b"
+    )
+
+    assert calls == ["key-a", "key-b"]
+    assert first["models"][0]["id"] == "model-for-key-a"
+    assert second["models"][0]["id"] == "model-for-key-b"
+
+
+async def test_openai_models_route_accepts_unsaved_credentials(app, api, monkeypatch):
+    calls = {}
+
+    async def fake_listing(settings, *, force=False, base_url=None, api_key=None):
+        calls.update(force=force, base_url=base_url, api_key=api_key)
+        return {"models": [{"id": "remote-model"}], "live": True, "error": ""}
+
+    monkeypatch.setattr(llm, "list_openai_models", fake_listing)
+    response = await api.post(
+        "/api/asr/openai/models", json={"baseUrl": "https://gateway.example.com", "apiKey": "sk-unsaved"}
+    )
+    assert response.status_code == 200
+    assert calls == {"force": True, "base_url": "https://gateway.example.com", "api_key": "sk-unsaved"}
+    assert response.json()["base"] == "https://gateway.example.com/v1"
+
+
+def test_trim_keeps_summary_but_removes_segments():
+    trimmed = _trim(
+        {
+            "id": "job",
+            "kind": "asr",
+            "status": "done",
+            "result": {
+                "segments": [{"text": "full"}],
+                "summary": {"summary": "short", "key_points": ["point"], "chapters": [{"time": 1, "title": "intro"}]},
+            },
+        }
+    )
+    assert "segments" not in trimmed["result"]
+    assert trimmed["result"]["summary"]["key_points"] == ["point"]
+    assert trimmed["result"]["hasSummary"] is True

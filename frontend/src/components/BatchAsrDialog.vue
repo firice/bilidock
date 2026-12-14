@@ -198,7 +198,7 @@ onBeforeUnmount(() => {
 
           <div class="bd-row">
             <label v-if="models.length" class="bd-field">
-              <span class="bd-label">模型</span>
+              <span class="bd-label">转写模型</span>
               <select v-model="state.model" class="select">
                 <option value="">默认（{{ meta.model || '引擎默认' }}）</option>
                 <option v-for="item in models" :key="item.id" :value="item.id">{{ item.label || item.id }}</option>
@@ -216,6 +216,7 @@ onBeforeUnmount(() => {
             <input v-model="state.summary" type="checkbox" />
             生成摘要与章节
           </label>
+          <p class="bd-hint">摘要与章节使用设置页的「对话模型（摘要 / 章节）」；此处的转写模型和翻译模型分别独立生效。</p>
 
           <p v-if="error" class="bd-error">{{ error }}</p>
 

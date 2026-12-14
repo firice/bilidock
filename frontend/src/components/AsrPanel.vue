@@ -324,7 +324,7 @@ onMounted(loadTranslateModels)
         <span class="badge badge-blue">{{ sourceLabel }}</span>
         <span class="badge badge-blue">{{ PROVIDER_LABELS[meta.provider] || '讯飞听写' }}</span>
       </div>
-      <span v-if="meta.model" class="asr-model">{{ meta.model }}</span>
+      <span v-if="meta.model" class="asr-model">转写模型：{{ meta.model }}</span>
     </header>
 
     <p v-if="!asrReady" class="asr-warn">
@@ -339,7 +339,7 @@ onMounted(loadTranslateModels)
         </select>
       </label>
       <label class="field">
-        <span class="field-label">模型</span>
+        <span class="field-label">转写模型</span>
         <select v-model="form.model" class="select" :disabled="running">
           <option value="">默认（{{ meta.model || 'small' }}）</option>
           <option v-for="item in models" :key="item.id || item.value || item" :value="item.id || item.value || item">
@@ -365,6 +365,7 @@ onMounted(loadTranslateModels)
         <input v-model="form.summary" type="checkbox" :disabled="running" />
         生成摘要与章节
       </label>
+      <p class="asr-hint">摘要与章节使用设置页的「对话模型（摘要 / 章节）」；转写模型和翻译模型不会代替它。</p>
       <div class="asr-rules">
         <label class="checkbox">
           <input v-model="form.skipSponsor" type="checkbox" :disabled="running" />
@@ -400,8 +401,12 @@ onMounted(loadTranslateModels)
         <span v-if="result.languageProbability">置信度：{{ Math.round(result.languageProbability * 100) }}%</span>
         <span>{{ segments.length }} 段</span>
         <span>时长：{{ formatDuration(result.duration || 0) }}</span>
-        <span v-if="result.model">模型：{{ result.model }}</span>
+        <span v-if="result.model">转写模型：{{ result.model }}</span>
+        <span v-if="result.summaryModel">摘要 / 章节模型：{{ result.summaryModel }}</span>
+        <span v-if="result.translationModel">翻译模型：{{ result.translationModel }}</span>
       </div>
+      <p v-if="result.summaryError" class="asr-error">摘要生成失败：{{ result.summaryError }}</p>
+      <p v-if="result.translationError" class="asr-error">翻译生成失败：{{ result.translationError }}</p>
 
       <div class="asr-actions">
         <input v-model="filter" class="input asr-search" type="search" placeholder="搜索转写内容…" />
@@ -430,6 +435,7 @@ onMounted(loadTranslateModels)
 
       <div v-if="summary && (summary.summary || (summary.key_points || []).length)" class="asr-summary-card">
         <h4><AppIcon name="sparkles" :size="14" /> AI 摘要</h4>
+        <p v-if="result.summaryModel" class="asr-model-note">摘要 / 章节模型：{{ result.summaryModel }}</p>
         <p v-if="summary.summary">{{ summary.summary }}</p>
         <ul v-if="(summary.key_points || []).length">
           <li v-for="(point, index) in summary.key_points" :key="index">{{ point }}</li>
@@ -493,6 +499,11 @@ onMounted(loadTranslateModels)
 }
 .asr-model {
   font-size: 12px;
+  color: var(--text-weak);
+}
+.asr-model-note {
+  margin: -6px 0 8px;
+  font-size: 11px;
   color: var(--text-weak);
 }
 .asr-form {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -9,6 +10,7 @@ from typing import Any
 import httpx
 
 from .formats import Segment
+from .urls import normalize_openai_base_url
 
 ProgressCallback = Callable[[float, str], None]
 ModelCallback = Callable[[str], None]
@@ -19,6 +21,7 @@ MAX_SUMMARY_CHARS = 12000
 INDEX_BASE = "https://index-translate.bilibili.com/v1"
 INDEX_MODEL_TTL = 600.0
 _MODEL_CACHE: dict[str, Any] = {"stamp": 0.0, "models": [], "live": False, "error": ""}
+_OPENAI_MODEL_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 LANG_NAMES = {
@@ -66,14 +69,15 @@ def _note_of(params: float) -> str:
 
 
 def _base_of(settings) -> str:
-    if settings.translate_api_base:
-        return settings.translate_api_base.rstrip("/")
-    if (settings.translate_provider or "bilibili") == "bilibili":
+    provider = (settings.translate_provider or "bilibili").lower()
+    if provider == "openai" and settings.translate_api_base:
+        return normalize_openai_base_url(settings.translate_api_base)
+    if provider == "bilibili":
         return INDEX_BASE
-    return (settings.openai_base_url or INDEX_BASE).rstrip("/")
+    return normalize_openai_base_url(settings.openai_base_url or INDEX_BASE)
 
 
-def _models_from_payload(payload: Any) -> list[dict[str, Any]]:
+def _models_from_payload(payload: Any, *, only_translated: bool = True) -> list[dict[str, Any]]:
 
     items = []
     if isinstance(payload, dict):
@@ -103,11 +107,12 @@ def _models_from_payload(payload: Any) -> list[dict[str, Any]]:
             }
         )
 
-    translated_only = [
-        m for m in models if "translate" in str(m["id"]).lower() or "translat" in str(m.get("note") or "").lower()
-    ]
-    if translated_only:
-        models = translated_only
+    if only_translated:
+        translated_only = [
+            m for m in models if "translate" in str(m["id"]).lower() or "translat" in str(m.get("note") or "").lower()
+        ]
+        if translated_only:
+            models = translated_only
     models.sort(key=lambda m: (m["params"] or 999, m["id"]))
     return models
 
@@ -144,6 +149,49 @@ async def list_index_models(settings, *, force: bool = False) -> dict[str, Any]:
         "live": _MODEL_CACHE["live"],
         "error": _MODEL_CACHE["error"],
     }
+
+
+async def list_openai_models(
+    settings,
+    *,
+    force: bool = False,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    """Fetch all models from a configured OpenAI-compatible /v1/models endpoint."""
+
+    base = normalize_openai_base_url(base_url if base_url is not None else getattr(settings, "openai_base_url", ""))
+    if not base:
+        return {"models": [], "live": False, "error": "未配置 OpenAI 兼容接口地址"}
+    token = str(api_key if api_key is not None else getattr(settings, "openai_api_key", "") or "").strip()
+    cache_key = (base, hashlib.sha256(token.encode("utf-8")).hexdigest())
+    now = time.time()
+    cached = _OPENAI_MODEL_CACHE.get(cache_key) or {}
+    if not force and cached.get("models") and now - float(cached.get("stamp") or 0) < INDEX_MODEL_TTL:
+        return {key: cached.get(key) for key in ("models", "live", "error")}
+    url = base.rstrip("/") + "/models"
+    headers = {"User-Agent": "BiliDock/1.1 (+https://github.com/)"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0)) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code == 401:
+            raise LlmError("OpenAI 兼容服务鉴权失败：API Key 无效")
+        if resp.status_code >= 400:
+            raise LlmError(f"HTTP {resp.status_code}")
+        models = _models_from_payload(resp.json(), only_translated=False)
+        if not models:
+            raise LlmError("模型列表为空")
+        cached = {"stamp": now, "models": models, "live": True, "error": ""}
+        _OPENAI_MODEL_CACHE[cache_key] = cached
+    except Exception as exc:
+        error = str(exc)
+        if not cached.get("models"):
+            return {"models": [], "live": False, "error": error}
+        cached = {**cached, "live": False, "error": error}
+        _OPENAI_MODEL_CACHE[cache_key] = cached
+    return {key: cached.get(key) for key in ("models", "live", "error")}
 
 
 def pick_model(models: list[dict[str, Any]], *, chars: int = 0, items: int = 0) -> tuple[str, str]:
@@ -184,12 +232,13 @@ async def index_chat(
     prompt: str,
     *,
     model: str | None = None,
+    prefer_translation_model: bool = True,
     max_tokens: int = 2048,
     temperature: float = 0.0,
 ) -> tuple[str, str]:
 
     base = _base_of(settings)
-    chosen = model or settings.translate_model
+    chosen = model or (settings.translate_model if prefer_translation_model else "")
     if not chosen:
         listing = await list_index_models(settings)
         chosen, _reason = pick_model(listing["models"], chars=len(prompt), items=1)
@@ -255,31 +304,58 @@ async def chat(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     response_format: dict[str, Any] | None = None,
+    model: str | None = None,
+    on_model: ModelCallback | None = None,
+    use_translation_config: bool = False,
 ) -> str:
     provider = (settings.translate_provider or "bilibili").lower()
 
-    if provider == "bilibili" and not settings.openai_api_key:
+    openai_key = str(getattr(settings, "openai_api_key", "") or "").strip()
+    translate_key = str(getattr(settings, "translate_api_key", "") or "").strip()
+    # Summary and chat requests use the dedicated OpenAI-compatible settings.
+    # Translation keeps its own gateway when the translate provider is OpenAI.
+    use_translate_openai = use_translation_config or (provider == "openai" and not openai_key)
+    api_key = (translate_key or openai_key) if use_translate_openai else openai_key
+    if provider == "bilibili" and not openai_key and not use_translation_config:
         system = "\n".join(m["content"] for m in messages if m.get("role") == "system")
         user = "\n".join(m["content"] for m in messages if m.get("role") != "system")
         prompt = f"{system}\n\n{user}" if system else user
-        content, _model = await index_chat(settings, prompt, max_tokens=max_tokens, temperature=temperature)
+        content, used_model = await index_chat(
+            settings,
+            prompt,
+            prefer_translation_model=False,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        if on_model and used_model:
+            on_model(used_model)
         return content
-    if not settings.openai_api_key:
+    if not api_key:
         raise LlmError("未配置 LLM API Key，无法使用翻译/摘要功能")
-    url = settings.openai_base_url.rstrip("/") + "/chat/completions"
+    raw_base = (
+        (settings.translate_api_base or settings.openai_base_url) if use_translate_openai else settings.openai_base_url
+    )
+    base = normalize_openai_base_url(raw_base)
+    if not base:
+        raise LlmError("未配置 OpenAI 兼容接口地址")
+    url = base.rstrip("/") + "/chat/completions"
+    chosen_model = model or (settings.translate_model if use_translate_openai else settings.openai_chat_model)
     payload: dict[str, Any] = {
-        "model": settings.openai_chat_model,
+        "model": chosen_model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
     if response_format:
         payload["response_format"] = response_format
+    if on_model and chosen_model:
+        on_model(chosen_model)
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(float(settings.openai_timeout), connect=20.0)) as client:
+        timeout = settings.translate_timeout if use_translate_openai else settings.openai_timeout
+        async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout), connect=20.0)) as client:
             resp = await client.post(
                 url,
-                headers={"Authorization": f"Bearer {settings.openai_api_key}"},
+                headers={"Authorization": f"Bearer {api_key}"},
                 json=payload,
             )
     except httpx.HTTPError as exc:
@@ -365,6 +441,8 @@ async def translate_segments(
     translated: list[Segment] = []
     total = len(segment_list)
     provider = (settings.translate_provider or "bilibili").lower()
+    if provider == "openai" and not (model or settings.translate_model):
+        raise LlmError("未配置翻译模型 ID")
 
     keyless = provider in ("microsoft", "volc", "google")
     index_mode = provider == "bilibili" or (provider != "openai" and not settings.openai_api_key)
@@ -377,7 +455,8 @@ async def translate_segments(
             from . import translate_providers as providers_mod
 
             try:
-                async with httpx.AsyncClient() as client:
+                provider_timeout = httpx.Timeout(float(settings.translate_timeout or 120.0), connect=15.0)
+                async with httpx.AsyncClient(timeout=provider_timeout) as client:
                     result = await providers_mod.translate(
                         client,
                         provider,
@@ -385,9 +464,9 @@ async def translate_segments(
                         "auto",
                         target_lang,
                         api_base=settings.translate_api_base,
-                        timeout=settings.translate_timeout,
+                        timeout=provider_timeout,
                     )
-                if on_model and not model:
+                if on_model and result is not None:
                     on_model(provider)
             except Exception as exc:
                 last_error = exc
@@ -400,7 +479,7 @@ async def translate_segments(
                 )
                 if translated_texts is not None:
                     result = translated_texts
-                    if on_model and used_model:
+                    if on_model and used_model and result:
                         on_model(used_model)
                     if failed:
                         last_error = LlmError(f"{failed} 条保留原文")
@@ -425,7 +504,15 @@ async def translate_segments(
             ]
             for attempt in range(2):
                 try:
-                    content = await chat(settings, messages, temperature=0.2 if attempt == 0 else 0.0, max_tokens=4096)
+                    content = await chat(
+                        settings,
+                        messages,
+                        temperature=0.2 if attempt == 0 else 0.0,
+                        max_tokens=4096,
+                        model=model or settings.translate_model,
+                        on_model=on_model,
+                        use_translation_config=True,
+                    )
                     parsed = _extract_json(content)
                     if not isinstance(parsed, list) or len(parsed) != len(batch):
                         raise LlmError("翻译结果条目数量与原文不一致")
@@ -451,7 +538,13 @@ async def translate_segments(
     return translated
 
 
-async def summarize(settings, segments: Iterable[Segment], *, language: str = "zh") -> dict[str, Any]:
+async def summarize(
+    settings,
+    segments: Iterable[Segment],
+    *,
+    language: str = "zh",
+    on_model: ModelCallback | None = None,
+) -> dict[str, Any]:
     segment_list = list(segments)
     if not segment_list:
         raise LlmError("没有可用于摘要的转写内容")
@@ -477,7 +570,21 @@ async def summarize(settings, segments: Iterable[Segment], *, language: str = "z
         },
         {"role": "user", "content": f"字幕（时间单位秒）：\n{transcript}"},
     ]
-    content = await chat(settings, messages, temperature=0.3, max_tokens=2048)
+    selected_model: list[str] = []
+
+    def record_model(selected: str) -> None:
+        selected_model.append(selected)
+        if on_model:
+            on_model(selected)
+
+    content = await chat(
+        settings,
+        messages,
+        temperature=0.3,
+        max_tokens=2048,
+        model=settings.openai_chat_model,
+        on_model=record_model,
+    )
     try:
         data = _extract_json(content)
     except LlmError as exc:
@@ -505,4 +612,5 @@ async def summarize(settings, segments: Iterable[Segment], *, language: str = "z
         "summary": str(data.get("summary") or "").strip(),
         "key_points": points[:10],
         "chapters": chapters[:10],
+        "model": selected_model[0] if selected_model else "",
     }

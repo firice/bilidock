@@ -5,6 +5,7 @@ from typing import Any
 from .asr import engine as asr_engine
 from .asr import engines as asr_engines
 from .asr.translate_providers import PROVIDER_META as _TRANSLATE_META
+from .asr.urls import normalize_openai_base_url
 from .config import Settings
 
 OVERRIDE_KEY = "settings:asr"
@@ -69,7 +70,7 @@ NOTES: dict[str, str] = {
     "xfyun": "讯飞听写是云端服务，没有 tiny/turbo 这类模型尺寸；那些是本地模型的规格。",
     "local": "本地 sherpa-onnx 模型首次使用时自动下载，走 GitHub 加速镜像（BILIDOCK_GH_PROXY=auto/direct/前缀）。",
     "credentials": "在线引擎的 Key 只存在服务端 SQLite（settings:asr），用于你自己发起的识别请求。",
-    "translate": "翻译复用这里的配置：B 站 Index-Translate 免 Key，OpenAI 兼容通道用上面的地址与 Key。",
+    "translate": "B 站 Index-Translate 免 Key；OpenAI 兼容翻译使用单独模型，可选翻译专用地址 / Key，未填写时回退到主 OpenAI 凭据。",
 }
 
 
@@ -99,6 +100,7 @@ NESTED_MAP: dict[str, dict[str, str]] = {
         "model": "translate_model",
         "apiBase": "translate_api_base",
         "apiKey": "translate_api_key",
+        "timeout": "translate_timeout",
     },
 }
 
@@ -181,7 +183,10 @@ def load_overrides(store: Any) -> dict[str, Any]:
                 if number:
                     sub[key] = number
             elif _has_value(value):
-                sub[key] = _text(value) if isinstance(value, str) else value
+                text = _text(value) if isinstance(value, str) else value
+                if group == "openai" and key == "baseUrl":
+                    text = normalize_openai_base_url(str(text))
+                sub[key] = text
         if sub:
             if "provider" in sub:
                 sub["provider"] = _text(sub["provider"]).lower()
@@ -267,6 +272,10 @@ def _merge(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
                     target.pop(key, None)
                 continue
             text = _text(value)
+            if group == "openai" and key == "baseUrl":
+                text = normalize_openai_base_url(text)
+            if group == "translate" and key == "apiBase" and str(target.get("provider") or "").lower() == "openai":
+                text = normalize_openai_base_url(text)
             if not text:
                 target.pop(key, None)
                 continue
@@ -494,7 +503,21 @@ def describe(settings: Settings, store: Any = None) -> dict[str, Any]:
             "model": effective.translate_model,
             "apiBase": effective.translate_api_base,
             "hasKey": bool(effective.translate_api_key),
+            "timeout": effective.translate_timeout,
             "options": [dict(item) for item in TRANSLATE_OPTIONS],
+        },
+        "retryPolicy": {
+            "asrAutomaticRetry": False,
+            "summaryAutomaticRetry": False,
+            "translationBatchAttempts": 2,
+            "translationItemFallback": True,
+            "failedTranslationKeepsOriginal": True,
+            "summaryAttempts": 1,
+            "failedSummaryKeepsSubtitles": True,
+        },
+        "timeouts": {
+            "openai": effective.openai_timeout,
+            "translate": effective.translate_timeout,
         },
         "providers": [dict(item) for item in providers],
         "models": {item["id"]: [dict(model) for model in item["models"]] for item in asr_engines.catalog()},

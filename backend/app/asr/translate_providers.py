@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+TimeoutValue = float | httpx.Timeout
+
 MICROSOFT_URL = "https://edge.microsoft.com/translate/translatetext"
 VOLC_URL = "https://translate.volcengine.com/crx/translate/v1/"
 INDEX_URL = "https://index-translate.bilibili.com/v1/chat/completions"
@@ -200,7 +202,7 @@ def _parse_json(text: str) -> Any:
 
 
 async def _post_json(
-    client: httpx.AsyncClient, url: str, payload: Any, timeout: float, provider: str
+    client: httpx.AsyncClient, url: str, payload: Any, timeout: TimeoutValue, provider: str
 ) -> httpx.Response:
     try:
         response = await client.post(
@@ -217,7 +219,7 @@ async def _post_json(
 
 
 async def _translate_microsoft(
-    client: httpx.AsyncClient, texts: list[str], source: str, target: str, timeout: float
+    client: httpx.AsyncClient, texts: list[str], source: str, target: str, timeout: TimeoutValue
 ) -> list[str]:
     from_lang = language("microsoft", source, source=True)
     to_lang = language("microsoft", target)
@@ -239,7 +241,7 @@ async def _translate_microsoft(
 
 
 async def _translate_volc(
-    client: httpx.AsyncClient, texts: list[str], source: str, target: str, timeout: float
+    client: httpx.AsyncClient, texts: list[str], source: str, target: str, timeout: TimeoutValue
 ) -> list[str]:
     out: list[str] = []
     for text in texts:
@@ -278,7 +280,7 @@ async def _translate_google(
     texts: list[str],
     source: str,
     target: str,
-    timeout: float,
+    timeout: TimeoutValue,
 ) -> list[str]:
 
     from_lang = language("google", source, source=True)
@@ -318,7 +320,7 @@ async def _translate_chat(
     texts: list[str],
     source: str,
     target: str,
-    timeout: float,
+    timeout: TimeoutValue,
     provider: str,
     *,
     api_key: str = "",
@@ -376,7 +378,7 @@ async def _translate_all(
     api_base: str = "",
     api_key: str = "",
     model: str = "",
-    timeout: float = 30.0,
+    timeout: TimeoutValue = 30.0,
 ) -> list[str]:
     if provider == "microsoft":
         return await _translate_microsoft(client, texts, source, target, timeout)
@@ -424,7 +426,7 @@ async def translate(
     api_base: str = "",
     api_key: str = "",
     model: str = "",
-    timeout: float = 30.0,
+    timeout: TimeoutValue = 30.0,
 ) -> list[str]:
 
     provider = (provider_id or "bilibili").lower()

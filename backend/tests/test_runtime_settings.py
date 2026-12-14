@@ -173,6 +173,8 @@ async def test_get_settings_exposes_asr_contract(api: httpx.AsyncClient):
         "xfyun",
         "openai",
         "translate",
+        "timeouts",
+        "retryPolicy",
         "providers",
         "models",
         "notes",
@@ -180,7 +182,12 @@ async def test_get_settings_exposes_asr_contract(api: httpx.AsyncClient):
         assert key in asr
     assert {"appId", "apiKey", "apiSecret", "host", "hasCredentials"} <= set(asr["xfyun"])
     assert {"baseUrl", "apiKey", "model", "chatModel", "timeout", "hasKey"} <= set(asr["openai"])
-    assert {"provider", "model", "apiBase", "hasKey", "options"} <= set(asr["translate"])
+    assert {"provider", "model", "apiBase", "hasKey", "timeout", "options"} <= set(asr["translate"])
+    assert asr["timeouts"] == {"openai": asr["openai"]["timeout"], "translate": asr["translate"]["timeout"]}
+    assert asr["retryPolicy"]["asrAutomaticRetry"] is False
+    assert asr["retryPolicy"]["summaryAutomaticRetry"] is False
+    assert asr["retryPolicy"]["translationBatchAttempts"] == 2
+    assert asr["retryPolicy"]["failedSummaryKeepsSubtitles"] is True
     engine_ids = [item["id"] for item in asr["providers"]]
     for expected in ("xfyun", "local", "openai", "volc", "gemini", "elevenlabs", "tencent", "soniox"):
         assert expected in engine_ids
@@ -207,7 +214,12 @@ async def test_post_settings_asr_roundtrip(api: httpx.AsyncClient):
             "chatModel": "gpt-4o-mini",
             "timeout": 120,
         },
-        "translate": {"provider": "openai", "model": "gpt-4o-mini", "apiBase": "https://gw.example.com/v1"},
+        "translate": {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "apiBase": "https://gw.example.com/v1",
+            "timeout": 45,
+        },
     }
     saved = await api.post("/api/settings/asr", json=payload)
     assert saved.status_code == 200
@@ -221,6 +233,7 @@ async def test_post_settings_asr_roundtrip(api: httpx.AsyncClient):
     assert body["openai"]["hasKey"] is True
     assert body["openai"]["timeout"] == 120
     assert body["translate"]["provider"] == "openai"
+    assert body["translate"]["timeout"] == 45
     assert body["translate"]["apiBase"] == "https://gw.example.com/v1"
 
     again = (await api.get("/api/settings")).json()["asr"]

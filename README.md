@@ -74,10 +74,29 @@ make lint
 | `BILIDOCK_SESSDATA` | 空 | B 站登录 Cookie |
 | `BILIDOCK_ASR_PROVIDER` | `xfyun` | 转写引擎 |
 | `BILIDOCK_ASR_MODEL` | `sensevoice` | 离线引擎的模型 |
+| `BILIDOCK_ASR_LANGUAGE` | `auto` | 默认转写语言 |
+| `BILIDOCK_ASR_WORKERS` | `1` | 后台 ASR 并发任务数 |
+| `BILIDOCK_ASR_MAX_UPLOAD_MB` | `512` | 音频上传大小上限 |
+| `BILIDOCK_ASR_KEEP_AUDIO` | `false` | 是否保留任务音频 |
 | `BILIDOCK_XFYUN_APP_ID` | 官方 Demo | 讯飞 APPID，可替换为自己的凭据 |
 | `BILIDOCK_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容服务地址 |
 | `BILIDOCK_OPENAI_API_KEY` | 空 | 用 OpenAI 兼容服务时需要 |
+| `BILIDOCK_OPENAI_ASR_MODEL` | `whisper-1` | OpenAI 兼容转写模型 |
+| `BILIDOCK_OPENAI_CHAT_MODEL` | `gpt-4o-mini` | 摘要与章节模型 |
+| `BILIDOCK_OPENAI_TIMEOUT` | `300` | OpenAI 转写 / 摘要单次请求上限（秒） |
 | `BILIDOCK_TRANSLATE_PROVIDER` | `bilibili` | 翻译通道 |
+| `BILIDOCK_TRANSLATE_API_BASE` | 空 | 翻译专用 OpenAI 兼容地址 |
+| `BILIDOCK_TRANSLATE_API_KEY` | 空 | 翻译专用 API Key |
+| `BILIDOCK_TRANSLATE_MODEL` | 空 | B 站模式留空自动推荐；OpenAI 兼容模式必须填写独立翻译模型 ID |
+| `BILIDOCK_TRANSLATE_TIMEOUT` | `120` | 翻译单次请求上限（秒） |
+
+### AI 转写中的三个模型
+
+设置页面会明确区分：**转写模型**负责音频转字幕，**摘要与章节模型**负责总结已生成的字幕，**翻译模型**负责目标语言译文。任务详情会显示实际使用的模型。摘要在有主 OpenAI Key 时使用主地址和摘要模型；没有主 Key 时，B 站模式从 Index-Translate 自动选摘要模型，OpenAI 翻译 provider 则复用其 API 凭据但仍使用独立的摘要模型，不会复用翻译模型。翻译专用地址 / Key 可选，未填写时回退到主 OpenAI 配置。
+
+设置页可以修改 OpenAI 和翻译请求 timeout。timeout 只限制单次网络请求，不限制后台任务总时长。转写、模型发现和摘要没有自动重试；Index-Translate / OpenAI 兼容翻译批次最多尝试两次。Index 和免 Key 直连 provider 在适用时会按段兜底；OpenAI 兼容批次失败不逐条重试。最终失败的字幕会保留原文；摘要失败会保留字幕并显示错误。重试次数目前没有可配置项。
+
+API 参考见 [`docs/api.md`](docs/api.md)；运行实例还提供 `/docs`、`/redoc`、`/openapi.json` 和 `/api-docs`。
 
 ## Star 曲线
 

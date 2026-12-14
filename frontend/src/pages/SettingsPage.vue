@@ -460,7 +460,7 @@ onMounted(() => {
       </div>
       <p class="hint">
         当前引擎：{{ (asrMeta.provider || (health.asr && health.asr.provider)) || 'xfyun' }} ·
-        模型：{{ asrMeta.model || (health.asr && health.asr.model) || 'iat' }}
+        转写模型：{{ asrMeta.model || (health.asr && health.asr.model) || 'iat' }}
         <template v-if="health.asr && health.asr.reason"> · {{ health.asr.reason }}</template>
       </p>
       <AsrEngineSettings ref="asrEngine" :asr="asrMeta" :health="health" @saved="onAsrSaved" />

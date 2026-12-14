@@ -19,7 +19,7 @@ const form = reactive({
   language: 'auto',
   xfyun: { appId: '', apiKey: '', apiSecret: '', host: '' },
   openai: { baseUrl: '', apiKey: '', model: '', chatModel: '', timeout: 300 },
-  translate: { provider: 'bilibili', model: '', apiBase: '', apiKey: '' }
+  translate: { provider: 'bilibili', model: '', apiBase: '', apiKey: '', timeout: 120 }
 })
 const saving = ref(false)
 const testing = ref('')
@@ -27,10 +27,26 @@ const testResult = reactive({ provider: '', available: null, reason: '', model: 
 const trModels = ref([])
 const trAuto = ref('')
 const trError = ref('')
+const openaiModels = ref([])
+const openaiModelError = ref('')
+const openaiModelsLive = ref(false)
+const openaiRefreshing = ref(false)
 
 const providers = computed(() => props.asr?.providers || [])
 const models = computed(() => props.asr?.models || {})
 const notes = computed(() => props.asr?.notes || {})
+const retryPolicy = computed(() => props.asr?.retryPolicy || {})
+const retryHint = computed(() => {
+  const p = retryPolicy.value
+  const transcribe = p.asrAutomaticRetry ? '会自动重试' : '不自动重试'
+  const summary = p.summaryAutomaticRetry ? '会自动重试' : '不自动重试'
+  const attempts = Number(p.translationBatchAttempts) || 2
+  const summaryAttempts = Number(p.summaryAttempts) || 1
+  const itemFallback = p.translationItemFallback ? 'Index / 免 Key 直连 provider 失败时尝试逐条兜底' : '不逐条兜底'
+  const originalFallback = p.failedTranslationKeepsOriginal ? '最终失败条目保留原文' : '最终失败条目不保证保留原文'
+  const subtitleFallback = p.failedSummaryKeepsSubtitles ? '失败仍保留字幕' : '失败可能影响字幕'
+  return `固定策略（当前不可调）：转写${transcribe}；摘要/章节${summary}；Index / OpenAI 兼容翻译批次最多尝试 ${attempts} 次；${itemFallback}；OpenAI 兼容批次失败不逐条重试；${originalFallback}。摘要最多请求 ${summaryAttempts} 次，${subtitleFallback}。`
+})
 const current = computed(() => providers.value.find((item) => item.id === form.provider) || null)
 const localModels = computed(() => models.value.local || [])
 const xfyunVariants = computed(() => models.value.xfyun || [])
@@ -38,6 +54,22 @@ const translateOptions = computed(() => props.asr?.translate?.options || [])
 const trCurrentDesc = computed(() => {
   const hit = translateOptions.value.find((item) => item.id === form.translate.provider)
   return hit ? hit.desc || '' : ''
+})
+const openaiTimeout = computed(() => Number(form.openai.timeout) || 300)
+const translateTimeout = computed(() => Number(form.translate.timeout) || 120)
+const openaiTimeoutHint = computed(() => ['OpenAI 转写和使用主 API Key 的摘要/章节请求：', openaiTimeout.value, ' 秒；连接最多 30 秒（对话连接最多 20 秒）'].join(''))
+const translateTimeoutHint = computed(() => ['翻译请求及使用 Index-Translate / 翻译专用 API 的摘要：', translateTimeout.value, ' 秒'].join(''))
+const summaryUsesOpenAi = computed(() => Boolean(
+  form.openai.apiKey ||
+    props.asr?.openai?.hasKey ||
+    (form.translate.provider === 'openai' && (form.translate.apiKey || props.asr?.translate?.hasKey))
+))
+const summaryModeHint = computed(() => {
+  if (form.openai.apiKey || props.asr?.openai?.hasKey) return '摘要 / 章节使用上方独立的摘要模型和主 OpenAI 地址。'
+  if (summaryUsesOpenAi.value) return '摘要 / 章节复用翻译专用 API 地址与 Key，但使用这里的摘要模型，不使用翻译模型。'
+  if (form.translate.provider === 'bilibili') return '未配置 OpenAI Key 时，摘要走 B 站 Index-Translate 并自动选摘要模型；不会复用翻译模型。'
+  if (form.translate.provider === 'openai') return '当前没有摘要凭据；请配置主 OpenAI Key，或为翻译专用接口填写 Key 后使用其摘要模型。'
+  return '当前没有摘要凭据；配置上方 OpenAI Key，或切换到免 Key 的 B 站 Index-Translate。'
 })
 
 const localCatalog = ref([])
@@ -56,6 +88,14 @@ const onlineEngines = computed(() => providers.value.filter((item) => item.kind 
 const otherEngines = computed(() => providers.value.filter((item) => item.kind === 'none'))
 
 const currentModels = computed(() => models.value[form.provider] || [])
+const openaiModelOptions = computed(() => {
+  const items = [...openaiModels.value]
+  const ids = new Set(items.map((item) => item.id))
+  for (const id of [form.openai.model, form.openai.chatModel]) {
+    if (id && !ids.has(id)) items.push({ id, note: '当前配置' })
+  }
+  return items
+})
 const currentCreds = computed(() => (current.value && current.value.credentials) || [])
 const LANG_LABELS = { zh: '中文', en: '英语', ja: '日语', ko: '韩语', yue: '粤语', auto: '自动' }
 const langText = (langs) => {
@@ -172,6 +212,7 @@ function syncFromProps() {
   form.translate.model = t.model || ''
   form.translate.apiBase = t.apiBase || ''
   form.translate.apiKey = ''
+  form.translate.timeout = Number(t.timeout) || 120
 }
 
 async function pick(provider) {
@@ -183,6 +224,7 @@ async function pick(provider) {
   if (meta && meta.id === 'xfyun') form.model = 'iat'
   resetCredentials(provider)
   if (meta && meta.kind === 'local') loadLocalModels()
+  if (provider === 'openai' && form.openai.baseUrl) refreshOpenAiModels()
 }
 
 async function save() {
@@ -210,10 +252,12 @@ async function save() {
       translate: {
         provider: form.translate.provider,
         model: form.translate.model,
-        apiBase: form.translate.apiBase
+        apiBase: form.translate.apiBase,
+        timeout: Number(form.translate.timeout) || 120
       }
     }
-    if (form.provider !== 'xfyun') payload.model = form.model
+    if (form.provider === 'openai') payload.model = form.openai.model
+    else if (form.provider !== 'xfyun') payload.model = form.model
     else payload.model = 'iat'
 
     if (form.xfyun.apiKey) payload.xfyun.apiKey = form.xfyun.apiKey
@@ -263,6 +307,23 @@ async function loadTranslateModels() {
   }
 }
 
+async function refreshOpenAiModels() {
+  openaiRefreshing.value = true
+  openaiModelError.value = ''
+  try {
+    const data = await api.openAiModels({ baseUrl: form.openai.baseUrl, apiKey: form.openai.apiKey })
+    openaiModels.value = data.models || []
+    openaiModelsLive.value = Boolean(data.live)
+    openaiModelError.value = data.error || ''
+    if (!form.openai.model && openaiModels.value.length) form.openai.model = openaiModels.value[0].id
+    if (!form.openai.chatModel && openaiModels.value.length) form.openai.chatModel = openaiModels.value[0].id
+  } catch (err) {
+    if (!isAborted(err)) openaiModelError.value = err.message || '模型列表不可用'
+  } finally {
+    openaiRefreshing.value = false
+  }
+}
+
 watch(
   () => form.translate.provider,
   (value, old) => {
@@ -285,6 +346,7 @@ onMounted(() => {
   syncFromProps()
   loadTranslateModels()
   loadLocalModels()
+  if (form.provider === 'openai' && form.openai.baseUrl) refreshOpenAiModels()
 })
 
 defineExpose({ syncFromProps })
@@ -319,7 +381,7 @@ defineExpose({ syncFromProps })
 
     <div v-if="form.provider === 'local'" class="grid-2">
       <label class="field">
-        <span class="field-label">本地模型</span>
+        <span class="field-label">本地转写模型</span>
         <select v-model="form.model" class="select">
           <option v-for="item in currentModels" :key="item.id" :value="item.id">{{ item.label }}</option>
         </select>
@@ -395,15 +457,19 @@ defineExpose({ syncFromProps })
     </div>
 
     <template v-else>
-      <div v-if="currentModels.length" class="grid-2">
+      <div v-if="currentModels.length || form.provider === 'openai'" class="grid-2">
         <label class="field">
-          <span class="field-label">识别模型</span>
-          <select v-model="form.model" class="select">
+          <span class="field-label">转写模型</span>
+          <select v-if="form.provider !== 'openai'" v-model="form.model" class="select">
             <option v-for="item in currentModels" :key="item.id" :value="item.id">{{ item.label }}</option>
           </select>
+          <select v-else v-model="form.openai.model" class="select">
+            <option v-for="item in openaiModelOptions" :key="item.id" :value="item.id">{{ item.id }}<template v-if="item.note"> · {{ item.note }}</template></option>
+          </select>
         </label>
+
       </div>
-      <div v-if="currentCreds.length" class="grid-2">
+      <div v-if="currentCreds.length && form.provider !== 'openai'" class="grid-2">
         <label v-for="cred in currentCreds" :key="cred.key" class="field">
           <span class="field-label">{{ cred.label }}</span>
           <input
@@ -414,13 +480,45 @@ defineExpose({ syncFromProps })
           />
         </label>
       </div>
-      <div v-if="form.provider === 'openai'" class="grid-2">
-        <label class="field">
-          <span class="field-label">对话模型（摘要 / 翻译）</span>
-          <input v-model="form.openai.chatModel" class="input" placeholder="gpt-4o-mini" />
-        </label>
-      </div>
     </template>
+
+    <section class="llm-block">
+      <div class="section-sub"><h3>摘要与章节模型</h3></div>
+      <p class="engine-note">{{ summaryModeHint }} 转写模型只负责把音频变成字幕；翻译模型只负责生成译文。三种模型各自独立。</p>
+      <div class="grid-2">
+        <label class="field">
+          <span class="field-label">接口地址</span>
+          <input v-model="form.openai.baseUrl" class="input" placeholder="https://api.openai.com/v1" />
+        </label>
+        <label class="field">
+          <span class="field-label">API Key</span>
+          <input v-model="form.openai.apiKey" class="input" type="password" :placeholder="asr && asr.openai && asr.openai.hasKey ? '已配置（留空则不修改）' : 'sk-…'" />
+        </label>
+        <label class="field">
+          <span class="field-label">请求超时（秒）</span>
+          <input v-model.number="form.openai.timeout" class="input" type="number" min="10" max="3600" step="10" />
+          <span class="field-hint">{{ openaiTimeoutHint }}</span>
+        </label>
+        <label v-if="summaryUsesOpenAi" class="field">
+          <span class="field-label">摘要与章节模型</span>
+          <select v-if="openaiModelOptions.length" v-model="form.openai.chatModel" class="select">
+            <option v-for="item in openaiModelOptions" :key="`chat-${item.id}`" :value="item.id">{{ item.id }}<template v-if="item.note"> · {{ item.note }}</template></option>
+          </select>
+          <input v-else v-model="form.openai.chatModel" class="input" placeholder="gpt-4o-mini" />
+        </label>
+        <div v-else class="field model-mode">
+          <span class="field-label">摘要与章节模型</span>
+          <span>{{ summaryModeHint }}</span>
+        </div>
+        <div class="field model-refresh">
+          <span class="field-label">在线模型列表</span>
+          <button class="btn btn-sm btn-ghost" type="button" :disabled="openaiRefreshing" @click="refreshOpenAiModels">
+            <AppIcon name="refresh" :size="14" />{{ openaiRefreshing ? '刷新中…' : '从 /v1/models 刷新' }}
+          </button>
+          <span class="model-refresh-note" :class="{ bad: openaiModelError }">{{ openaiModelError || (openaiModelsLive ? `已读取 ${openaiModels.length} 个模型` : '填写地址与 Key 后刷新') }}</span>
+        </div>
+      </div>
+    </section>
 
     <div class="engine-actions">
       <label class="field engine-lang">
@@ -443,12 +541,19 @@ defineExpose({ syncFromProps })
 
     <div class="translate-block">
       <div class="section-sub"><h3>翻译</h3></div>
+      <p class="engine-note">翻译模型只在任务勾选目标语言时使用；它与上面的摘要 / 章节模型互不替代。</p>
+      <p class="engine-note">{{ retryHint }}</p>
       <div class="grid-2">
         <label class="field">
           <span class="field-label">翻译引擎</span>
           <select v-model="form.translate.provider" class="select">
             <option v-for="item in translateOptions" :key="item.id" :value="item.id">{{ item.label }}</option>
           </select>
+        </label>
+        <label class="field">
+          <span class="field-label">翻译请求超时（秒）</span>
+          <input v-model.number="form.translate.timeout" class="input" type="number" min="10" max="3600" step="10" />
+          <span class="field-hint">{{ translateTimeoutHint }}</span>
         </label>
         <label v-if="form.translate.provider === 'bilibili'" class="field">
           <span class="field-label">翻译模型</span>
@@ -458,6 +563,10 @@ defineExpose({ syncFromProps })
           </select>
         </label>
         <template v-if="form.translate.provider === 'openai'">
+          <label class="field">
+            <span class="field-label">翻译模型（OpenAI 兼容）</span>
+            <input v-model="form.translate.model" class="input" placeholder="输入翻译接口支持的模型 ID" />
+          </label>
           <label class="field">
             <span class="field-label">接口地址</span>
             <input v-model="form.translate.apiBase" class="input" placeholder="https://api.example.com/v1" />
@@ -504,6 +613,17 @@ defineExpose({ syncFromProps })
   flex-wrap: wrap;
 }
 
+.model-refresh {
+  align-items: flex-start;
+}
+.model-refresh-note {
+  font-size: 11px;
+  color: var(--text-weak);
+  line-height: 1.5;
+}
+.model-refresh-note.bad {
+  color: var(--danger, #ff6b6b);
+}
 .translate-result {
   font-size: 12.5px;
   color: var(--text-2);

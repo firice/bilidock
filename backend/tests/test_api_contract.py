@@ -7,6 +7,11 @@ from app.main import create_app
 def test_openapi_exposes_agent_and_download_routes():
     spec = create_app().openapi()
     paths = spec["paths"]
+    assert "/api/asr/upload" in paths
+    assert "/api/asr/jobs" in paths
+    assert "/api/asr/jobs/{job_id}" in paths
+    assert "/api/asr/openai/models" in paths
+    assert "/api/asr/translate/models" in paths
     assert "/api/video/{bvid}/formats" in paths
     assert "/api/video/{bvid}/stream" in paths
     assert "/api/video/{bvid}/audio" in paths
@@ -14,6 +19,7 @@ def test_openapi_exposes_agent_and_download_routes():
     assert "/api/download/batch" in paths
     assert "/api/agent/manifest" in paths
     assert "/api/agent/tools" in paths
+    assert "未保存的地址和 Key 只用于本次请求" in paths["/api/asr/openai/models"]["post"]["description"]
 
 
 def test_search_aliases_are_registered():

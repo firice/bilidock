@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .formats import Segment, Transcript
+from .urls import normalize_openai_base_url
 
 Progress = Callable[[float, str], None]
 
@@ -65,7 +66,7 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
     ):
         self.settings = settings
 
-        self.base_url = (base_url or settings.openai_base_url or "").rstrip("/")
+        self.base_url = normalize_openai_base_url(base_url or settings.openai_base_url)
         self.api_key = api_key or settings.openai_api_key
         self.name = name or "openai"
         self.model_name = model or getattr(settings, "openai_asr_model", "") or "whisper-1"

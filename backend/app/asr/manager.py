@@ -273,7 +273,8 @@ class AsrManager:
                             on_model=used_models.append,
                         )
                     )
-                    result["translationModel"] = used_models[0] if used_models else (translate_model or "auto")
+                    if used_models or translate_model:
+                        result["translationModel"] = used_models[0] if used_models else translate_model
                     tfiles = self._write_subtitles(f"{ctx.job_id}.translated", translated)
                     ctx.store.set(
                         f"asr:{ctx.job_id}:translated",
@@ -293,9 +294,18 @@ class AsrManager:
 
             if want_summary:
                 ctx.update(stage="生成摘要", progress=0.96)
+                summary_models: list[str] = []
                 try:
-                    result["summary"] = asyncio.run(asr_llm.summarize(settings, segments, language="zh"))
+                    summary = asyncio.run(
+                        asr_llm.summarize(settings, segments, language="zh", on_model=summary_models.append)
+                    )
+                    summary_model = summary.pop("model", "")
+                    if summary_model or summary_models:
+                        result["summaryModel"] = summary_model or summary_models[0]
+                    result["summary"] = summary
                 except Exception as exc:
+                    if summary_models:
+                        result["summaryModel"] = summary_models[0]
                     result["summaryError"] = error_summary(str(exc))
 
             ctx.update(stage="完成", progress=0.99, message=f"共 {len(segments)} 条字幕")

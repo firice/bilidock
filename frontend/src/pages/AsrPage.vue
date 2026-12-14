@@ -33,7 +33,14 @@ const meta = computed(() => (store.settings && store.settings.asr) || {})
 const asrProviderLabel = (provider) => PROVIDER_LABELS[provider] || '讯飞听写'
 const ready = computed(() => health.value.available !== false)
 const languages = computed(() => meta.value.languages || [])
-const models = computed(() => meta.value.localModels || [])
+const models = computed(() => {
+  const provider = meta.value.provider || health.value.provider || 'local'
+  const source = (meta.value.models && meta.value.models[provider]) || meta.value.localModels || []
+  const ids = source.map((item) => (typeof item === 'string' ? item : item && item.id)).filter(Boolean)
+  const selected = provider === 'openai' && meta.value.openai && meta.value.openai.model
+  if (selected && !ids.includes(selected)) ids.unshift(selected)
+  return ids
+})
 const translateTargets = computed(() => meta.value.translateTargets || [])
 
 function onFile(event) {
@@ -208,7 +215,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label class="field">
-          <span class="field-label">模型</span>
+          <span class="field-label">转写模型</span>
           <select v-model="form.model" class="select">
             <option value="">默认</option>
             <option v-for="item in models" :key="item" :value="item">{{ item }}</option>
@@ -221,6 +228,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label class="checkbox"><input v-model="form.summary" type="checkbox" />摘要/章节</label>
+        <p class="hint form-hint">摘要与章节使用设置页的「对话模型（摘要 / 章节）」；转写模型和翻译模型分别独立生效。</p>
         <label class="checkbox"><input v-model="form.skipSilence" type="checkbox" />跳过无声</label>
         <button class="btn btn-primary" type="button" :disabled="uploading || !ready" @click="upload">
           <span v-if="uploading" class="spinner" style="width: 14px; height: 14px" />
@@ -248,6 +256,7 @@ onBeforeUnmount(() => {
                 {{ sourceLabel(job) }} · {{ relativeTime(job.updatedAt || job.createdAt) }}
                 <template v-if="job.result && job.result.segmentCount"> · {{ job.result.segmentCount }} 段</template>
                 <template v-if="job.result && job.result.language"> · {{ job.result.language }}</template>
+                <template v-if="job.result && job.result.hasSummary"> · 有摘要</template>
               </span>
               <span v-if="job.status === 'running'" class="job-track">
                 <span :style="{ width: Math.max(2, Math.round((job.progress || 0) * 100)) + '%' }" />
@@ -283,9 +292,24 @@ onBeforeUnmount(() => {
           <div v-if="expanded === job.id && activeJob" class="job-detail">
             <p v-if="detailLoading" class="muted small">正在加载完整转写结果…</p>
             <p v-else-if="activeJob.status === 'error'" class="job-error">{{ activeJob.message || activeJob.error || '转写失败' }}</p>
-            <p v-if="activeJob.result && activeJob.result.summary && activeJob.result.summary.summary" class="job-summary">
-              {{ activeJob.result.summary.summary }}
-            </p>
+            <div v-if="activeJob.result" class="job-models">
+              <span v-if="activeJob.result.model">转写模型：{{ activeJob.result.provider || 'ASR' }} / {{ activeJob.result.model }}</span>
+              <span v-if="activeJob.result.summaryModel">摘要 / 章节模型：{{ activeJob.result.summaryModel }}</span>
+              <span v-if="activeJob.result.translationModel">翻译模型：{{ activeJob.result.translationModel }}</span>
+            </div>
+            <div v-if="activeJob.result && activeJob.result.summary" class="job-ai-result">
+              <p v-if="activeJob.result.summary.summary" class="job-summary">{{ activeJob.result.summary.summary }}</p>
+              <div v-if="activeJob.result.summary.key_points && activeJob.result.summary.key_points.length" class="job-points">
+                <strong>内容要点</strong>
+                <ul><li v-for="(point, index) in activeJob.result.summary.key_points" :key="`point-${index}`">{{ point }}</li></ul>
+              </div>
+              <div v-if="activeJob.result.summary.chapters && activeJob.result.summary.chapters.length" class="job-chapters">
+                <strong>章节</strong>
+                <ul><li v-for="(chapter, index) in activeJob.result.summary.chapters" :key="`chapter-${index}`"><span>{{ formatDuration(chapter.time) }}</span>{{ chapter.title }}</li></ul>
+              </div>
+            </div>
+            <p v-if="activeJob.result && activeJob.result.summaryError" class="job-error">摘要生成失败：{{ activeJob.result.summaryError }}</p>
+            <p v-if="activeJob.result && activeJob.result.translationError" class="job-error">翻译生成失败：{{ activeJob.result.translationError }}</p>
             <ul v-if="activeJob.result && activeJob.result.segments" class="job-segments">
               <li v-for="(seg, index) in activeJob.result.segments.slice(0, 200)" :key="index">
                 <span class="seg-time">{{ formatDuration(seg.start) }}</span>
@@ -492,11 +516,51 @@ onBeforeUnmount(() => {
   padding-top: 10px;
   border-top: 1px solid var(--border);
 }
+.job-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 10px;
+  color: var(--text-weak);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
 .job-summary {
   margin: 0 0 8px;
   font-size: 13px;
   line-height: 1.7;
   color: var(--text);
+}
+.job-ai-result {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft);
+}
+.job-points strong,
+.job-chapters strong {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.job-points ul,
+.job-chapters ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.job-chapters li {
+  display: flex;
+  gap: 8px;
+}
+.job-chapters li span {
+  min-width: 42px;
+  color: var(--brand-pink);
+  font-variant-numeric: tabular-nums;
 }
 .job-segments {
   list-style: none;

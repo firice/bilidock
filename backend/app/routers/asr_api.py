@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from .. import runtime_settings
 from ..asr import llm as asr_llm
 from ..asr import translate_providers as providers_mod
+from ..asr.urls import normalize_openai_base_url
 from ..bili import playlist as playlist_service
 from ..bili import video as video_service
 from ..config import Settings
@@ -70,6 +71,11 @@ class AsrJobPayload(BaseModel):
     silenceMin: float = 0.8
 
 
+class OpenAiModelsPayload(BaseModel):
+    baseUrl: str = ""
+    apiKey: str = ""
+
+
 def _store(request: Request) -> Store:
     return request.app.state.store
 
@@ -82,7 +88,7 @@ def _settings(request: Request) -> Settings:
 def _trim(job: dict[str, Any], full: bool = False) -> dict[str, Any]:
     result = job.get("result") or {}
     if result and not full:
-        result = {k: v for k, v in result.items() if k not in ("segments", "translatedSegments", "summary")}
+        result = {k: v for k, v in result.items() if k not in ("segments", "translatedSegments")}
         if job.get("result", {}).get("summary"):
             result["hasSummary"] = True
         result["hasSegments"] = bool(job.get("result", {}).get("segments"))
@@ -103,7 +109,7 @@ def _trim(job: dict[str, Any], full: bool = False) -> dict[str, Any]:
 
 @router.get(
     "/translate/models",
-    description="翻译引擎的实时模型列表（B 站 Index-Translate 免费接口）+ 智能推荐。 模型列表来自上游 /models，绝不写死：官方上新模型后这里立刻能看到。 provider=openai 时返回本机配置的对话模型，前端同一套 UI 不用改。",
+    description="返回当前翻译 provider 的可用模型；B 站 Index-Translate 从上游 /models 获取实时模型，OpenAI 兼容 provider 返回单独配置的翻译模型。",
 )
 async def translate_models(request: Request, refresh: bool = False):
 
@@ -125,21 +131,25 @@ async def translate_models(request: Request, refresh: bool = False):
             "providers": options,
         }
     if provider == "openai":
-        model = settings.openai_chat_model
+        model = settings.translate_model
         return {
             "provider": "openai",
-            "base": settings.openai_base_url,
+            "base": settings.translate_api_base or settings.openai_base_url,
             "live": True,
-            "models": [
-                {
-                    "id": model,
-                    "params": asr_llm._params_of(model),
-                    "note": "OpenAI 兼容",
-                    "vision": False,
-                }
-            ],
-            "auto": {"model": model, "reason": "使用配置的 openai_chat_model"},
-            "selected": "auto",
+            "models": (
+                [
+                    {
+                        "id": model,
+                        "params": asr_llm._params_of(model),
+                        "note": "OpenAI 兼容",
+                        "vision": False,
+                    }
+                ]
+                if model
+                else []
+            ),
+            "auto": {"model": model, "reason": "使用配置的 translate_model" if model else "请配置翻译模型 ID"},
+            "selected": model,
             "providers": options,
         }
     listing = await asr_llm.list_index_models(settings, force=refresh)
@@ -161,6 +171,49 @@ async def translate_models(request: Request, refresh: bool = False):
 async def list_jobs(request: Request, limit: int = Query(50, ge=1, le=200)):
     jobs = _store(request).list_jobs("asr", limit)
     return {"items": [_trim(j) for j in jobs]}
+
+
+@router.post(
+    "/openai/models",
+    description="刷新 OpenAI 兼容服务的 /v1/models 列表；未保存的地址和 Key 只用于本次请求，不写入配置。",
+)
+async def openai_models(request: Request, payload: OpenAiModelsPayload | None = None):
+    settings = _settings(request)
+    body = payload or OpenAiModelsPayload()
+    base_url = body.baseUrl.strip() or settings.openai_base_url
+    api_key = body.apiKey.strip() or settings.openai_api_key
+    listing = await asr_llm.list_openai_models(
+        settings,
+        force=True,
+        base_url=base_url,
+        api_key=api_key,
+    )
+    return {
+        "base": normalize_openai_base_url(base_url),
+        "models": listing.get("models") or [],
+        "live": bool(listing.get("live")),
+        "error": listing.get("error") or "",
+        "selected": {
+            "asr": settings.openai_asr_model,
+            "chat": settings.openai_chat_model,
+        },
+    }
+
+
+@router.get("/openai/models", description="读取已保存 OpenAI 兼容配置的 /v1/models 列表。")
+async def saved_openai_models(request: Request, refresh: bool = False):
+    settings = _settings(request)
+    listing = await asr_llm.list_openai_models(settings, force=refresh)
+    return {
+        "base": normalize_openai_base_url(settings.openai_base_url),
+        "models": listing.get("models") or [],
+        "live": bool(listing.get("live")),
+        "error": listing.get("error") or "",
+        "selected": {
+            "asr": settings.openai_asr_model,
+            "chat": settings.openai_chat_model,
+        },
+    }
 
 
 @router.get("/jobs/{job_id}")
