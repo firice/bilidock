@@ -20,7 +20,7 @@ import httpx
 from ..media_token import ALLOWED_MEDIA_HOSTS
 from ..url_security import UnsafeUrl, validate_remote_url_sync
 from .formats import Segment, Transcript
-from .urls import normalize_openai_base_url
+from .urls import normalize_openai_base_url, validate_openai_base_url_sync
 
 Progress = Callable[[float, str], None]
 
@@ -89,12 +89,10 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
         self.base_url = raw_base
         self.url_error = ""
         try:
-            parts = validate_remote_url_sync(
+            self.base_url = validate_openai_base_url_sync(
                 raw_base,
                 allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False)),
             )
-            if parts.scheme != "https" and not bool(getattr(settings, "allow_private_ai_endpoints", False)):
-                raise UnsafeUrl("OpenAI 兼容接口必须使用 HTTPS")
         except UnsafeUrl as exc:
             self.base_url = ""
             self.url_error = str(exc)

@@ -171,6 +171,7 @@ async def test_get_settings_exposes_asr_contract(api: httpx.AsyncClient):
         "device",
         "computeType",
         "language",
+        "allowPrivateAiEndpoints",
         "xfyun",
         "openai",
         "translate",
@@ -185,6 +186,7 @@ async def test_get_settings_exposes_asr_contract(api: httpx.AsyncClient):
     assert {"baseUrl", "apiKey", "model", "chatModel", "timeout", "hasKey"} <= set(asr["openai"])
     assert {"provider", "model", "apiBase", "hasKey", "timeout", "options"} <= set(asr["translate"])
     assert asr["timeouts"] == {"openai": asr["openai"]["timeout"], "translate": asr["translate"]["timeout"]}
+    assert asr["allowPrivateAiEndpoints"] is False
     assert asr["retryPolicy"]["asrAutomaticRetry"] is False
     assert asr["retryPolicy"]["summaryAutomaticRetry"] is False
     assert asr["retryPolicy"]["translationBatchAttempts"] == 2
@@ -199,6 +201,11 @@ async def test_get_settings_exposes_asr_contract(api: httpx.AsyncClient):
     assert {"local", "xfyun", "openai", "volc", "gemini"} <= set(asr["models"])
 
     assert asr["languages"] and asr["localModels"] and asr["translateTargets"]
+
+
+def test_describe_reports_private_ai_endpoint_environment_setting(settings: Settings):
+    settings.allow_private_ai_endpoints = True
+    assert runtime_settings.describe(settings)["allowPrivateAiEndpoints"] is True
 
 
 async def test_post_settings_asr_roundtrip(api: httpx.AsyncClient):

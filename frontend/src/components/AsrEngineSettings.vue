@@ -59,6 +59,9 @@ const openaiTimeout = computed(() => Number(form.openai.timeout) || 300)
 const translateTimeout = computed(() => Number(form.translate.timeout) || 120)
 const openaiTimeoutHint = computed(() => ['OpenAI 转写和使用主 API Key 的摘要/章节请求：', openaiTimeout.value, ' 秒；连接最多 30 秒（对话连接最多 20 秒）'].join(''))
 const translateTimeoutHint = computed(() => ['翻译请求及使用 Index-Translate / 翻译专用 API 的摘要：', translateTimeout.value, ' 秒'].join(''))
+const privateEndpointHint = computed(() => props.asr?.allowPrivateAiEndpoints
+  ? '已启用私有地址访问；可使用 host.docker.internal 等容器内可达地址。仅用于可信部署。'
+  : '默认禁止本地或保留网络地址；Docker 访问宿主机请在 .env 设置 BILIDOCK_ALLOW_PRIVATE_AI_ENDPOINTS=true 后重启。')
 const summaryUsesOpenAi = computed(() => Boolean(
   form.openai.apiKey ||
     props.asr?.openai?.hasKey ||
@@ -489,6 +492,7 @@ defineExpose({ syncFromProps })
         <label class="field">
           <span class="field-label">接口地址</span>
           <input v-model="form.openai.baseUrl" class="input" placeholder="https://api.openai.com/v1" />
+          <span class="field-hint">{{ privateEndpointHint }}</span>
         </label>
         <label class="field">
           <span class="field-label">API Key</span>
@@ -570,6 +574,7 @@ defineExpose({ syncFromProps })
           <label class="field">
             <span class="field-label">接口地址</span>
             <input v-model="form.translate.apiBase" class="input" placeholder="https://api.example.com/v1" />
+            <span class="field-hint">{{ privateEndpointHint }}</span>
           </label>
           <label class="field">
             <span class="field-label">API Key</span>

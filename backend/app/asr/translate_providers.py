@@ -6,7 +6,8 @@ from typing import Any
 
 import httpx
 
-from ..url_security import UnsafeUrl, validate_remote_url
+from ..url_security import UnsafeUrl
+from .urls import validate_openai_base_url
 
 TimeoutValue = float | httpx.Timeout
 
@@ -398,9 +399,8 @@ async def _translate_all(
     url = f"{base}/chat/completions"
     if provider == "openai":
         try:
-            await validate_remote_url(url, allow_private=allow_private)
-            if not allow_private and not url.lower().startswith("https://"):
-                raise UnsafeUrl("OpenAI 兼容接口必须使用 HTTPS")
+            base = await validate_openai_base_url(base, allow_private=allow_private)
+            url = f"{base.rstrip('/')}/chat/completions"
         except UnsafeUrl as exc:
             raise ProviderError("openai", str(exc)) from exc
     chunk = BILIBILI_CHUNK if provider == "bilibili" else OTHER_CHUNK

@@ -483,6 +483,7 @@ def describe(settings: Settings, store: Any = None) -> dict[str, Any]:
         "device": effective.asr_device,
         "computeType": effective.asr_compute_type,
         "language": effective.asr_language,
+        "allowPrivateAiEndpoints": bool(getattr(effective, "allow_private_ai_endpoints", False)),
         "xfyun": {
             "appId": effective.xfyun_app_id,
             "apiKey": mask(effective.xfyun_api_key),

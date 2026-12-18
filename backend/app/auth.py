@@ -93,12 +93,22 @@ def _forwarded_value(value: str | None) -> str:
     return (str(value or "").split(",", 1)[0]).strip()
 
 
+def _http_scheme(scheme: str) -> str:
+    value = str(scheme or "").strip().lower()
+    if value == "ws":
+        return "http"
+    if value == "wss":
+        return "https"
+    return value
+
+
 def request_origin(request: Request, settings: Any) -> str | None:
     trust_proxy = bool(getattr(settings, "trust_proxy_headers", False))
-    scheme = request.url.scheme
+    scheme = _http_scheme(request.url.scheme)
     host = request.headers.get("host") or request.url.netloc
     if trust_proxy:
-        scheme = _forwarded_value(request.headers.get("x-forwarded-proto")) or scheme
+        forwarded_scheme = _forwarded_value(request.headers.get("x-forwarded-proto"))
+        scheme = _http_scheme(forwarded_scheme) or scheme
         host = _forwarded_value(request.headers.get("x-forwarded-host")) or host
     return _normalise_origin(f"{scheme}://{host}")
 

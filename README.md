@@ -85,6 +85,7 @@ make lint
 | `BILIDOCK_IMAGE` | `ghcr.io/firice/bilidock:latest` | 使用的镜像 |
 | `BILIDOCK_AUTH_DISABLED` | `false` | 是否关闭 API 认证；公网部署不要关闭 |
 | `BILIDOCK_APP_TOKEN` | 空 | 应用令牌；留空时自动生成并保存到 `data/app.token` |
+| `BILIDOCK_TRUST_PROXY_HEADERS` | `false` | 信任反向代理传入的 `X-Forwarded-*`；只在代理会覆盖这些头且容器端口不直接暴露时开启 |
 | `BILIDOCK_SESSDATA` | 空 | B 站登录 Cookie |
 | `BILIDOCK_ASR_PROVIDER` | `xfyun` | 转写引擎 |
 | `BILIDOCK_ASR_MODEL` | `sensevoice` | 离线引擎的模型 |
@@ -98,6 +99,7 @@ make lint
 | `BILIDOCK_OPENAI_ASR_MODEL` | `whisper-1` | OpenAI 兼容转写模型 |
 | `BILIDOCK_OPENAI_CHAT_MODEL` | `gpt-4o-mini` | 摘要与章节模型 |
 | `BILIDOCK_OPENAI_TIMEOUT` | `300` | OpenAI 转写 / 摘要单次请求上限（秒） |
+| `BILIDOCK_ALLOW_PRIVATE_AI_ENDPOINTS` | `false` | 允许 AI 接口访问本地 / 私有 / 保留地址；使用 `host.docker.internal` 时显式设为 `true` |
 | `BILIDOCK_TRANSLATE_PROVIDER` | `bilibili` | 翻译通道 |
 | `BILIDOCK_TRANSLATE_API_BASE` | 空 | 翻译专用 OpenAI 兼容地址 |
 | `BILIDOCK_TRANSLATE_API_KEY` | 空 | 翻译专用 API Key |
@@ -107,6 +109,17 @@ make lint
 ### AI 转写中的三个模型
 
 设置页面会明确区分：**转写模型**负责音频转字幕，**摘要与章节模型**负责总结已生成的字幕，**翻译模型**负责目标语言译文。任务详情会显示实际使用的模型。摘要在有主 OpenAI Key 时使用主地址和摘要模型；没有主 Key 时，B 站模式从 Index-Translate 自动选摘要模型，OpenAI 翻译 provider 则复用其 API 凭据但仍使用独立的摘要模型，不会复用翻译模型。翻译专用地址 / Key 可选，未填写时回退到主 OpenAI 配置。
+
+默认会拒绝本地、私有和保留网络地址，以防止服务端请求伪造。若 BiliDock 在 Docker 中，需要访问宿主机上的 OpenAI 兼容服务，可以在 `.env` 显式开启并重启容器：
+
+```dotenv
+BILIDOCK_ALLOW_PRIVATE_AI_ENDPOINTS=true
+BILIDOCK_OPENAI_BASE_URL=http://host.docker.internal:8000/v1
+```
+
+Docker Desktop 通常可直接解析 `host.docker.internal`。Linux Docker Engine 若无法解析该名称，还需要在 Compose 服务中加入 `extra_hosts: ["host.docker.internal:host-gateway"]`。开启后应只连接你信任的内部服务；此开关会影响摘要、章节、转写和翻译使用的 OpenAI 兼容地址。
+
+若通过 HTTPS 反向代理访问 BiliDock，浏览器会发送 HTTPS Origin。确认代理会覆盖 `X-Forwarded-Proto` / `X-Forwarded-Host`，且后端端口只可由该代理访问后，可在 `.env` 设置 `BILIDOCK_TRUST_PROXY_HEADERS=true` 并重启。直接以 `http://localhost:3090` 访问无需开启。
 
 设置页可以修改 OpenAI 和翻译请求 timeout。timeout 只限制单次网络请求，不限制后台任务总时长。转写、模型发现和摘要没有自动重试；Index-Translate / OpenAI 兼容翻译批次最多尝试两次。Index 和免 Key 直连 provider 在适用时会按段兜底；OpenAI 兼容批次失败不逐条重试。最终失败的字幕会保留原文；摘要失败会保留字幕并显示错误。重试次数目前没有可配置项。
 

@@ -97,6 +97,10 @@ def test_compose_exposes_the_host_port():
     assert service["healthcheck"]["test"][-1].endswith("/api/health")
     assert service["environment"]["BILIDOCK_AUTH_DISABLED"] == "${BILIDOCK_AUTH_DISABLED:-false}"
     assert service["environment"]["BILIDOCK_APP_TOKEN"] == "${BILIDOCK_APP_TOKEN:-}"
+    assert service["environment"]["BILIDOCK_TRUST_PROXY_HEADERS"] == "${BILIDOCK_TRUST_PROXY_HEADERS:-false}"
+    assert (
+        service["environment"]["BILIDOCK_ALLOW_PRIVATE_AI_ENDPOINTS"] == "${BILIDOCK_ALLOW_PRIVATE_AI_ENDPOINTS:-false}"
+    )
     for key in (
         "BILIDOCK_ASR_LANGUAGE",
         "BILIDOCK_ASR_WORKERS",
@@ -106,6 +110,8 @@ def test_compose_exposes_the_host_port():
         "BILIDOCK_OPENAI_ASR_MODEL",
         "BILIDOCK_OPENAI_CHAT_MODEL",
         "BILIDOCK_OPENAI_TIMEOUT",
+        "BILIDOCK_TRUST_PROXY_HEADERS",
+        "BILIDOCK_ALLOW_PRIVATE_AI_ENDPOINTS",
         "BILIDOCK_TRANSLATE_API_BASE",
         "BILIDOCK_TRANSLATE_API_KEY",
         "BILIDOCK_TRANSLATE_MODEL",
