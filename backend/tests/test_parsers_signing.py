@@ -242,7 +242,7 @@ class TestMediaToken:
             ("https://i0.hdslb.com/a.jpg", True),
             ("https://api.bilibili.com/x", True),
             ("https://evil.com/a.mp4", False),
-            ("https://zz12.yirujs.com/a.m4a", False),
+            ("https://edge-17.cdn.example/a.m4a", False),
             ("http://127.0.0.1/a.mp4", False),
             ("file:///etc/passwd", False),
             ("https://bilivideo.com.evil.com/a", False),
@@ -254,7 +254,6 @@ class TestMediaToken:
 
     def test_allowlist_covers_cdn_suffixes(self):
         assert "hdslb.com" in ALLOWED_MEDIA_HOSTS
-        assert "yirujs.com" not in ALLOWED_MEDIA_HOSTS
         for raw in (
             "https://i0.hdslb.com/bfs/archive/a.jpg",
             "https://archive.biliimg.com/bfs/archive/b.jpg",

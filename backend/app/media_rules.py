@@ -217,6 +217,10 @@ async def analyse_silence(
             out,
             ffmpeg_bin=settings.ffmpeg_bin,
             headers=headers,
+            allowed_hosts=None,
+            allow_unlisted_https_redirects=True,
+            require_audio_stream=True,
+            ffprobe_bin=settings.ffprobe_bin,
         )
         duration = await asyncio.to_thread(
             asr_engine.probe_duration,

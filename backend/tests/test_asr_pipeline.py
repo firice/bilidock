@@ -8,7 +8,6 @@ from app.asr.formats import Segment, Transcript
 from app.asr.manager import AsrManager
 from app.config import Settings
 from app.jobs import JobManager
-from app.media_token import BILIBILI_AUDIO_HOSTS
 from app.store import Store
 
 
@@ -64,10 +63,12 @@ def test_asr_pipeline_upload(monkeypatch, tmp_path):
 
     source = tmp_path / "input.mp3"
     source.write_bytes(b"fake-audio" * 300)
+    extract_kwargs = {}
 
     monkeypatch.setattr(asr_engine, "create_transcriber", lambda _settings: FakeTranscriber())
 
     def fake_extract(src, dest, **kwargs):
+        extract_kwargs.update(kwargs)
         Path(dest).write_bytes(b"a" * 4096)
         return Path(dest)
 
@@ -84,6 +85,7 @@ def test_asr_pipeline_upload(monkeypatch, tmp_path):
     )
     done = _wait(store, job["id"])
     assert done["status"] == "done", done
+    assert extract_kwargs["require_audio_stream"] is True
     result = done["result"]
     assert result["segmentCount"] >= 1
     assert result["provider"] == "fake-whisper"
@@ -98,7 +100,7 @@ def test_asr_pipeline_upload(monkeypatch, tmp_path):
     assert not source.exists()
 
 
-def test_bilibili_asr_passes_partner_cdn_hosts_to_audio_download(monkeypatch, tmp_path):
+def test_bilibili_asr_allows_public_https_cdn_redirects(monkeypatch, tmp_path):
     settings = Settings(data_dir=tmp_path, asr_provider="local", asr_model="tiny", asr_workers=1)
     settings.ensure_dirs()
     store = Store(settings.database_path)
@@ -130,15 +132,16 @@ def test_bilibili_asr_passes_partner_cdn_hosts_to_audio_download(monkeypatch, tm
                 "source": "bilibili",
                 "bvid": "BV1test",
                 "cid": 123,
-                "title": "partner CDN test",
+                "title": "dynamic CDN test",
                 "language": "zh",
                 "skipSponsor": False,
             }
         )
         done = _wait(store, job["id"])
         assert done["status"] == "done", done
-        assert extract_kwargs["allowed_hosts"] == BILIBILI_AUDIO_HOSTS
-        assert "yirujs.com" in extract_kwargs["allowed_hosts"]
+        assert extract_kwargs["allowed_hosts"] is None
+        assert extract_kwargs["allow_unlisted_https_redirects"] is True
+        assert extract_kwargs["require_audio_stream"] is True
     finally:
         jobs.shutdown()
 

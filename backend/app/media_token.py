@@ -19,9 +19,6 @@ ALLOWED_MEDIA_HOSTS = (
     "biliapi.net",
     "szbdyd.com",
 )
-# Bilibili audio streams can redirect through its China Mobile CDN partner.
-# Keep this extra suffix scoped to trusted Bilibili audio jobs.
-BILIBILI_AUDIO_HOSTS = (*ALLOWED_MEDIA_HOSTS, "yirujs.com")
 
 
 def _b64(data: bytes) -> str:

@@ -305,13 +305,12 @@ class TestAsrHelpers:
         finally:
             path.unlink(missing_ok=True)
 
-    def test_safe_download_allows_bilibili_audio_redirect_to_yirujs(self, monkeypatch):
-        hosts = ("upos-sz-mirrorhw.bilivideo.com", "zz12.yirujs.com")
-        start = f"https://{hosts[0]}/audio.m4a"
-        target = f"https://{hosts[1]}/audio.m4a"
+    def test_safe_download_allows_public_https_audio_cdn_redirect(self, monkeypatch):
+        start = "https://media.example/audio.m4a"
+        target = "https://edge-17.cdn.example/audio.m4a"
         responses = {
             start: (302, {"location": target}, b""),
-            target: (206, {"content-length": "1"}, b"a"),
+            target: (206, {"content-length": "1", "content-type": "video/mp4"}, b"a"),
         }
         requests = []
 
@@ -342,20 +341,33 @@ class TestAsrHelpers:
 
         monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
         monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
-        path = safe_download_to_temp(start, allowed_hosts=("bilivideo.com", "yirujs.com"))
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        monkeypatch.setattr(
+            asr_engine.subprocess,
+            "run",
+            lambda command, **_kwargs: subprocess.CompletedProcess(
+                command, 0, stdout='{"streams":[{"codec_type":"audio"}]}', stderr=""
+            ),
+        )
+        path = safe_download_to_temp(
+            start,
+            allowed_hosts=("media.example",),
+            allow_unlisted_https_redirects=True,
+            require_audio_stream=True,
+        )
         try:
             assert path.read_bytes() == b"a"
             assert requests == [start, target]
         finally:
             path.unlink(missing_ok=True)
 
-    def test_safe_download_rejects_yirujs_for_generic_media_sources(self, monkeypatch):
+    def test_safe_download_rejects_unlisted_redirect_by_default(self, monkeypatch):
         start = "https://upos-sz-mirrorhw.bilivideo.com/audio.m4a"
         monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
 
         class FakeResponse:
             status_code = 302
-            headers = {"location": "https://zz12.yirujs.com/audio.m4a"}
+            headers = {"location": "https://edge-17.cdn.example/audio.m4a"}
 
             def close(self):
                 return None
@@ -373,6 +385,159 @@ class TestAsrHelpers:
         monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
         with pytest.raises(ValueError, match="允许列表"):
             safe_download_to_temp(start, allowed_hosts=("bilivideo.com",))
+
+    def test_safe_download_rejects_http_in_dynamic_redirect_mode(self, monkeypatch):
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+
+        class FakeResponse:
+            status_code = 302
+            headers = {"location": "http://cdn.example/audio.m4a"}
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        with pytest.raises(ValueError, match="只允许 HTTPS"):
+            safe_download_to_temp(
+                "https://media.example/audio.m4a",
+                allowed_hosts=("media.example",),
+                allow_unlisted_https_redirects=True,
+            )
+
+    def test_safe_download_rejects_nonstandard_https_redirect_port(self, monkeypatch):
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+
+        class FakeResponse:
+            status_code = 302
+            headers = {"location": "https://edge.cdn.example:8443/audio.m4a"}
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        with pytest.raises(ValueError, match="443 端口"):
+            safe_download_to_temp(
+                "https://media.example/audio.m4a",
+                allowed_hosts=("media.example",),
+                allow_unlisted_https_redirects=True,
+            )
+
+    @pytest.mark.parametrize(
+        "body,content_type",
+        [
+            (b"#EXTM3U\n#EXTINF:4,\nhttps://cdn.example/segment.ts\n", None),
+            (b"\xef\xbb\xbf \t#EXTM3U\n#EXTINF:4,\nsegment.ts\n", "video/mp4"),
+            (b"<?xml version='1.0'?>\n<MPD><Period/></MPD>", "application/octet-stream"),
+            (b"<!-- MPD comment -->\n<MPD><Period/></MPD>", "audio/mp4"),
+            ("<MPD><Period/></MPD>".encode("utf-16"), "application/octet-stream"),
+            (b"<!doctype html><html>login required</html>", "text/html"),
+        ],
+    )
+    def test_safe_download_rejects_media_manifests_before_probe(self, monkeypatch, tmp_path, body, content_type):
+        monkeypatch.setattr(asr_engine.tempfile, "tempdir", str(tmp_path))
+        probe_calls = []
+        monkeypatch.setattr(asr_engine.subprocess, "run", lambda *args, **kwargs: probe_calls.append(args))
+
+        class FakeResponse:
+            def __init__(self):
+                self.status_code = 200
+                self.headers = {"content-type": content_type} if content_type else {}
+
+            def iter_bytes(self, _chunk_size):
+                yield body
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        with pytest.raises(AudioExtractionError, match="媒体清单或文本内容"):
+            safe_download_to_temp(
+                "https://media.example/stream.m3u8",
+                allowed_hosts=("media.example",),
+                allow_unlisted_https_redirects=True,
+                require_audio_stream=True,
+            )
+        assert list(tmp_path.iterdir()) == []
+        assert probe_calls == []
+
+    def test_extract_audio_rejects_local_hls_before_launching_tools(self, monkeypatch, tmp_path):
+        playlist = tmp_path / "stream.m3u8"
+        playlist.write_bytes(b"\xef\xbb\xbf  #EXTM3U\n#EXTINF:4,\nsegment.ts\n")
+        monkeypatch.setattr(asr_engine, "_ffmpeg_path", lambda _bin: pytest.fail("ffmpeg must not launch"))
+        monkeypatch.setattr(
+            asr_engine.subprocess, "run", lambda *args, **kwargs: pytest.fail("ffprobe must not launch")
+        )
+        with pytest.raises(AudioExtractionError, match="媒体清单或文本内容"):
+            asr_engine.extract_audio(playlist, tmp_path / "out.mp3")
+
+    def test_audio_probe_rejects_video_without_audio_stream(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        monkeypatch.setattr(
+            asr_engine.subprocess,
+            "run",
+            lambda command, **_kwargs: subprocess.CompletedProcess(
+                command, 0, stdout='{"streams":[{"codec_type":"video"}]}', stderr=""
+            ),
+        )
+        with pytest.raises(AudioExtractionError, match="不含音频流"):
+            asr_engine._require_audio_stream(tmp_path / "silent.mp4", "ffprobe")
+
+    def test_extract_audio_rejects_uploaded_video_without_audio_before_ffmpeg(self, monkeypatch, tmp_path):
+        video = tmp_path / "silent.mp4"
+        video.write_bytes(b"video bytes")
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        monkeypatch.setattr(
+            asr_engine.subprocess,
+            "run",
+            lambda command, **_kwargs: subprocess.CompletedProcess(
+                command, 0, stdout='{"streams":[{"codec_type":"video"}]}', stderr=""
+            ),
+        )
+        monkeypatch.setattr(asr_engine, "_ffmpeg_path", lambda _bin: pytest.fail("ffmpeg must not launch"))
+        with pytest.raises(AudioExtractionError, match="不含音频流"):
+            extract_audio(video, tmp_path / "out.mp3", require_audio_stream=True)
+
+    def test_audio_probe_accepts_audio_only_media(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        monkeypatch.setattr(
+            asr_engine.subprocess,
+            "run",
+            lambda command, **_kwargs: subprocess.CompletedProcess(
+                command, 0, stdout='{"streams":[{"codec_type":"audio"}]}', stderr=""
+            ),
+        )
+        asr_engine._require_audio_stream(tmp_path / "audio.m4a", "ffprobe")
 
     def test_safe_download_rejects_oversized_response_and_cleans_temp(self, monkeypatch):
         closed: list[bool] = []
@@ -418,6 +583,38 @@ class TestAsrHelpers:
         with pytest.raises(ValueError, match="本地或保留"):
             asr_engine._resolve_public_ip("media.example", 443, timeout=1)
 
+    def test_safe_download_rejects_mixed_public_and_private_dns_answers(self, monkeypatch):
+        monkeypatch.setattr(
+            asr_engine.socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.8", port)),
+            ],
+        )
+        with pytest.raises(ValueError, match="本地或保留"):
+            asr_engine._resolve_public_ip("media.example", 443, timeout=1)
+
+    def test_pinned_transport_fails_closed_for_host_mismatch(self):
+        transport = asr_engine._PinnedHostTransport("media.example", "93.184.216.34")
+        try:
+            connected_hosts = []
+            transport._pool._network_backend._backend.connect_tcp = lambda host, *_args, **_kwargs: (
+                connected_hosts.append(host)
+            )
+            transport._pool._network_backend.connect_tcp(host="media.example", port=443)
+            assert connected_hosts == ["93.184.216.34"]
+            with pytest.raises(OSError, match="未固定"):
+                transport._pool._network_backend.connect_tcp(host="other.example", port=443)
+            with pytest.raises(OSError, match="Unix socket"):
+                transport._pool._network_backend.connect_unix_socket(path="/tmp/socket")
+        finally:
+            transport.close()
+
+    def test_extract_audio_rejects_non_http_url_schemes(self, tmp_path):
+        with pytest.raises(AudioExtractionError, match="只支持本地文件或 HTTP"):
+            extract_audio("file:///etc/passwd", tmp_path / "out.mp3")
+
     def test_extract_audio_never_passes_remote_url_to_ffmpeg(self, monkeypatch, tmp_path):
         source_url = "https://media.example/audio.mp3"
         downloaded = tmp_path / "download.mp3"
@@ -437,6 +634,7 @@ class TestAsrHelpers:
         assert output.exists()
         assert source_url not in commands[0]
         assert str(downloaded) in commands[0]
+        assert commands[0][commands[0].index("-protocol_whitelist") + 1] == "file,crypto,data"
         assert not downloaded.exists()
 
     def test_split_audio_requires_ffmpeg(self, tmp_path):

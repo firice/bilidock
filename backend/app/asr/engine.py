@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import shutil
 import socket
 import subprocess
@@ -293,8 +294,10 @@ class _PinnedHostTransport(httpx.HTTPTransport):
                 self._backend = httpcore.SyncBackend()
 
             def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                if str(host).lower().rstrip(".") != str(pinned_host).lower().rstrip("."):
+                    raise OSError("拒绝连接未固定的音频下载主机")
                 return self._backend.connect_tcp(
-                    pinned_ip if host == pinned_host else host,
+                    pinned_ip,
                     port,
                     timeout,
                     local_address,
@@ -302,7 +305,7 @@ class _PinnedHostTransport(httpx.HTTPTransport):
                 )
 
             def connect_unix_socket(self, path, timeout=None, socket_options=None):
-                return self._backend.connect_unix_socket(path, timeout, socket_options)
+                raise OSError("音频下载 transport 不允许 Unix socket")
 
         self._pool._network_backend = _PinnedBackend()
 
@@ -330,8 +333,11 @@ def safe_download_to_temp(
     max_bytes: int = _MAX_AUDIO_DOWNLOAD_BYTES,
     max_redirects: int = _MAX_AUDIO_REDIRECTS,
     allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
+    allow_unlisted_https_redirects: bool = False,
+    require_audio_stream: bool = False,
+    ffprobe_bin: str = "ffprobe",
 ) -> Path:
-    """Download a remote audio URL after validating every request hop.
+    """Download media without exposing redirects or manifests to ffmpeg.
 
     Each hop gets a fresh client with a transport pinned to the address resolved
     immediately before that request. This prevents DNS rebinding between URL
@@ -357,9 +363,16 @@ def safe_download_to_temp(
                 # The resolver below is bounded and supplies the address used by
                 # the transport, so URL validation must not perform an unbounded
                 # second DNS lookup here.
-                parts = validate_remote_url_sync(current, allowed_hosts=allowed_hosts, allow_private=True)
+                hop_hosts = allowed_hosts
+                if redirects and allow_unlisted_https_redirects:
+                    hop_hosts = None
+                parts = validate_remote_url_sync(current, allowed_hosts=hop_hosts, allow_private=True)
             except UnsafeUrl:
                 raise
+            if allow_unlisted_https_redirects and parts.scheme != "https":
+                raise UnsafeUrl("音频下载及重定向只允许 HTTPS")
+            if allow_unlisted_https_redirects and parts.port not in (None, 443):
+                raise UnsafeUrl("动态音频重定向只允许 HTTPS 443 端口")
             if time.monotonic() >= deadline:
                 raise AudioExtractionError("下载音频超时")
 
@@ -417,6 +430,10 @@ def safe_download_to_temp(
                         handle.write(chunk)
                 if total <= 0:
                     raise AudioExtractionError("下载音频为空")
+                if _is_media_manifest(temp_path):
+                    raise AudioExtractionError("远程响应是媒体清单或文本内容，不能当作音频文件直接下载")
+                if require_audio_stream:
+                    _require_audio_stream(temp_path, ffprobe_bin)
                 return temp_path
             except AudioExtractionError:
                 raise
@@ -443,18 +460,41 @@ def extract_audio(
     headers: dict[str, str] | None = None,
     timeout: int = 900,
     allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
+    allow_unlisted_https_redirects: bool = False,
+    require_audio_stream: bool = False,
+    ffprobe_bin: str = "ffprobe",
 ) -> Path:
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 1024:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg = _ffmpeg_path(ffmpeg_bin)
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
     source = str(src)
     downloaded: Path | None = None
-    if urlsplit(source).scheme.lower() in {"http", "https"}:
+    try:
+        source_scheme = urlsplit(source).scheme.lower()
+    except ValueError as exc:
+        raise AudioExtractionError("音频地址无效") from exc
+    if source_scheme not in {"", "http", "https"}:
+        raise AudioExtractionError("只支持本地文件或 HTTP(S) 音频地址")
+    is_remote = source_scheme in {"http", "https"}
+    if not is_remote and Path(source).is_file() and _is_media_manifest(Path(source)):
+        raise AudioExtractionError("本地输入是媒体清单或文本内容，不能直接转写")
+    if require_audio_stream and not is_remote:
+        _require_audio_stream(source, ffprobe_bin)
+    ffmpeg = _ffmpeg_path(ffmpeg_bin)
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
+    cmd.extend(["-protocol_whitelist", "file,crypto,data"])
+    if is_remote:
         try:
-            downloaded = safe_download_to_temp(source, headers=headers, timeout=timeout, allowed_hosts=allowed_hosts)
+            downloaded = safe_download_to_temp(
+                source,
+                headers=headers,
+                timeout=timeout,
+                allowed_hosts=allowed_hosts,
+                allow_unlisted_https_redirects=allow_unlisted_https_redirects,
+                require_audio_stream=require_audio_stream,
+                ffprobe_bin=ffprobe_bin,
+            )
         except UnsafeUrl as exc:
             raise AudioExtractionError(str(exc)) from exc
         source = str(downloaded)
@@ -506,18 +546,79 @@ def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
         return 0.0
     try:
         proc = subprocess.run(
-            [probe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
+            [
+                probe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
             capture_output=True,
             text=True,
             timeout=60,
         )
         if proc.returncode != 0:
             return 0.0
-        import json
-
         return float((json.loads(proc.stdout or "{}").get("format") or {}).get("duration") or 0)
     except Exception:
         return 0.0
+
+
+def _require_audio_stream(path: str | Path, ffprobe_bin: str) -> None:
+    probe = shutil.which(ffprobe_bin) or (ffprobe_bin if Path(ffprobe_bin).exists() else None)
+    if not probe:
+        raise AudioExtractionError("无法验证下载内容：未找到 ffprobe")
+    try:
+        proc = subprocess.run(
+            [
+                probe,
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,crypto,data",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise AudioExtractionError("下载结果不是有效的音视频文件")
+        streams = json.loads(proc.stdout or "{}").get("streams") or []
+    except subprocess.TimeoutExpired as exc:
+        raise AudioExtractionError("验证下载音频格式超时") from exc
+    except AudioExtractionError:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise AudioExtractionError("验证下载音频格式失败") from exc
+    if not any((stream or {}).get("codec_type") == "audio" for stream in streams):
+        raise AudioExtractionError("音频接口返回的文件不含音频流")
+
+
+def _is_media_manifest(path: str | Path) -> bool:
+    try:
+        with Path(path).open("rb") as handle:
+            prefix = handle.read(64 * 1024)
+    except OSError:
+        return False
+    if prefix.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = prefix.decode("utf-16", errors="ignore")
+    else:
+        text = prefix.decode("utf-8-sig", errors="ignore")
+    normalized = text.lstrip("\ufeff \t\r\n")
+    if not normalized:
+        return bool(prefix)
+    upper = normalized.upper()
+    return upper.startswith(("#EXTM3U", "FFCONCAT VERSION", "[PLAYLIST]", "[REFERENCE]", "<?XML", "<ASX", "<SMIL")) or (
+        upper.startswith("<")
+    )
 
 
 def _credentials(settings, engine_id: str) -> dict[str, str]:

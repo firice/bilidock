@@ -140,9 +140,12 @@ async def test_analyse_silence_keeps_event_loop_responsive(monkeypatch, tmp_path
     )
 
     async def fake_playurl(client, settings, bvid, cid, qn=32):
-        return {"audios": [{"bandwidth": 128000, "rawUrl": "http://x/a.m4a"}], "duration": 10}
+        return {"audios": [{"bandwidth": 128000, "rawUrl": "https://x/a.m4a"}], "duration": 10}
+
+    extract_kwargs = {}
 
     def slow_extract(*args, **kwargs):
+        extract_kwargs.update(kwargs)
         time.sleep(0.3)
 
     monkeypatch.setattr(video_service, "get_playurl", fake_playurl)
@@ -167,5 +170,9 @@ async def test_analyse_silence_keeps_event_loop_responsive(monkeypatch, tmp_path
 
     assert payload["duration"] == 10.0
     assert payload["count"] == 1
+    assert extract_kwargs["allowed_hosts"] is None
+    assert extract_kwargs["allow_unlisted_https_redirects"] is True
+    assert extract_kwargs["require_audio_stream"] is True
+    assert extract_kwargs["ffprobe_bin"] == settings.ffprobe_bin
 
     assert ticks[0] >= 5, f"事件循环被阻塞了，心跳只跑了 {ticks[0]} 次"
