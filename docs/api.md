@@ -11,6 +11,15 @@ BiliDock 的完整 OpenAPI 文档由运行中的 FastAPI 自动生成：
 
 API 认证默认开启。浏览器会自动完成会话初始化；可信的 Agent/REST 客户端可在每个请求中用 `X-BiliDock-App-Token` 携带数据目录中的 `app.token`，无需浏览器 Cookie 或 CSRF 令牌。需要使用会话模式时，先请求 `GET /api/auth/bootstrap` 获取 CSRF Cookie 和令牌，再用应用令牌和 `X-CSRF-Token` 请求 `POST /api/auth/session`，之后复用返回的会话 Cookie 和 CSRF 令牌访问其他接口。签名后的 `/img`、`/media`、`/media/hls` 和 `/api/cast/...` 只依靠 URL 签名，供图片、播放器和外部投屏设备直接访问。
 
+CLI 客户端的源码入口是 `backend/app/cli.py`。从仓库根目录运行时，请把 `backend` 放入 Python 模块路径；它会读取 `BILIDOCK_APP_TOKEN`，或读取 `BILIDOCK_DATA_DIR/app.token`（默认 `./data/app.token`）：
+
+```bash
+PYTHONPATH=backend BILIDOCK_URL=http://127.0.0.1:8088 BILIDOCK_DATA_DIR=./data \
+  .venv/bin/python -m app.cli formats BV... --json
+```
+
+`--token` 可覆盖自动读取的令牌。除 `health` 外，CLI 命令均通过 `X-BiliDock-App-Token` 访问受保护接口。
+
 ## 任务流程
 
 ### `POST /api/asr/upload`

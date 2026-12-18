@@ -16,7 +16,20 @@ DEFAULT_API = os.environ.get("BILIDOCK_URL", "http://127.0.0.1:8080").rstrip("/"
 
 
 def _client(args: argparse.Namespace) -> httpx.Client:
-    return httpx.Client(base_url=args.api.rstrip("/"), timeout=httpx.Timeout(60.0, connect=15.0))
+    token = str(getattr(args, "token", "") or os.environ.get("BILIDOCK_APP_TOKEN", "") or "").strip()
+    if not token:
+        data_dir = Path(os.environ.get("BILIDOCK_DATA_DIR", "./data"))
+        token_file = data_dir / "app.token"
+        try:
+            token = token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    headers = {"X-BiliDock-App-Token": token} if token else None
+    return httpx.Client(
+        base_url=args.api.rstrip("/"),
+        timeout=httpx.Timeout(60.0, connect=15.0),
+        headers=headers,
+    )
 
 
 def _error(response: httpx.Response) -> str:
@@ -311,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api", default=DEFAULT_API, help=f"BiliDock API 地址（默认 {DEFAULT_API}）")
     parser.add_argument("--json", action="store_true", help="输出 JSON（便于脚本/Agent 解析）")
     parser.add_argument("--quiet", action="store_true", help="不打印任务进度")
+    parser.add_argument("--token", default=os.environ.get("BILIDOCK_APP_TOKEN", ""), help="应用令牌；默认读取 BILIDOCK_APP_TOKEN 或 data/app.token")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("health", help="服务与 ASR 引擎状态")
@@ -390,6 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
         child.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
         child.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS, help="不打印进度")
         child.add_argument("--api", default=argparse.SUPPRESS, help="API 地址")
+        child.add_argument("--token", default=argparse.SUPPRESS, help="应用令牌")
 
     return parser
 

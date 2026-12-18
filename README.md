@@ -47,6 +47,15 @@ open http://127.0.0.1:3090
 
 API 认证默认开启（`BILIDOCK_AUTH_DISABLED=false`）。首次启动会在 `./data/app.token` 生成应用令牌；浏览器界面会自动建立会话。直接调用 Agent 或 REST API 的可信客户端可在每个请求中用 `X-BiliDock-App-Token` 携带该令牌；也可以先请求 `/api/auth/bootstrap`，再用应用令牌和 `X-CSRF-Token` 请求 `/api/auth/session`，之后复用会话 Cookie。签名后的图片、媒体和投屏链接不需要浏览器会话。只有在可信的本地开发环境中才应设置 `BILIDOCK_AUTH_DISABLED=true`。
 
+命令行客户端会自动读取 `BILIDOCK_APP_TOKEN`，未设置时读取 `BILIDOCK_DATA_DIR/app.token`（默认 `./data/app.token`）：
+
+```bash
+PYTHONPATH=backend BILIDOCK_URL=http://127.0.0.1:8088 BILIDOCK_DATA_DIR=./data \
+  .venv/bin/python -m app.cli search 测试 --json
+```
+
+也可以显式传入令牌：`PYTHONPATH=backend .venv/bin/python -m app.cli --api http://127.0.0.1:8088 --token "$(cat data/app.token)" info BV...`。`health` 是公开状态接口；其他 CLI 命令在认证开启时都需要应用令牌。
+
 **登录 B 站账号**（可选，登录后能同步自己的收藏夹）：
 浏览器登录 bilibili.com → 开发者工具 → Application → Cookies → `https://www.bilibili.com` →
 复制 `SESSDATA`（必填）、`bili_jct`、`DedeUserID`，在「设置 → 账号」粘贴保存。登录信息只存在你自己的数据目录里。

@@ -16,13 +16,13 @@ import httpx
 
 from .asr import formats as asr_formats
 from .bili import video as video_service
-from .bili.client import BiliClient
+from .bili.client import BiliClient, _pinned_client
 from .cast import CastService
 from .config import Settings
 from .jobs import JobContext, JobManager
 from .media_token import ALLOWED_MEDIA_HOSTS
 from .store import Store
-from .url_security import validate_remote_url
+from .url_security import resolve_public_host
 
 _SAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
@@ -109,59 +109,61 @@ async def _download_external_file(
     current = str(url).strip()
     redirects = 0
     destination_touched = False
+    request_timeout = max(0.1, min(float(timeout), 900.0))
 
     try:
-        async with httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=max(0.1, min(float(timeout), 900.0)),
-            trust_env=False,
-            cookies={},
-        ) as client:
-            while True:
-                await validate_remote_url(current, allowed_hosts=ALLOWED_MEDIA_HOSTS)
-                response: httpx.Response | None = None
-                try:
-                    request = client.build_request("GET", current, headers=request_headers)
-                    # build_request may merge a client's cookie jar.  Remove these
-                    # headers again so this helper never sends Cookie or Origin.
-                    for key in list(request.headers):
-                        if key.casefold() in {"cookie", "origin"}:
-                            del request.headers[key]
-                    response = await client.send(request, stream=True)
-                    status = response.status_code
-                    if status in _REDIRECT_STATUS_CODES:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise RuntimeError("直链服务器重定向缺少目标")
-                        redirects += 1
-                        if redirects > max_redirects:
-                            raise RuntimeError("直链服务器重定向次数过多")
-                        current = urljoin(current, location)
-                        continue
-                    if status < 200 or status >= 300:
-                        raise RuntimeError(f"直链下载失败（HTTP {status}）")
-                    announced = response.headers.get("content-length")
-                    if announced:
-                        try:
-                            announced_size = int(announced)
-                        except ValueError as exc:
-                            raise RuntimeError("直链服务器返回了无效大小") from exc
-                        if announced_size < 0 or announced_size > max_bytes:
+        while True:
+            # Resolve and pin each hop immediately before connecting. A regular
+            # client after validation would perform a second DNS lookup and leave
+            # a DNS-rebinding window between the safety check and the request.
+            parts, ip = await resolve_public_host(current, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+            client = _pinned_client(parts, ip, request_timeout)
+            response: httpx.Response | None = None
+            try:
+                request = client.build_request("GET", current, headers=request_headers)
+                # build_request may merge a client's cookie jar. Remove these
+                # headers again so this helper never sends Cookie or Origin.
+                for key in list(request.headers):
+                    if key.casefold() in {"cookie", "origin"}:
+                        del request.headers[key]
+                response = await client.send(request, stream=True)
+                status = response.status_code
+                if status in _REDIRECT_STATUS_CODES:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise RuntimeError("直链服务器重定向缺少目标")
+                    redirects += 1
+                    if redirects > max_redirects:
+                        raise RuntimeError("直链服务器重定向次数过多")
+                    current = urljoin(current, location)
+                    continue
+                if status < 200 or status >= 300:
+                    raise RuntimeError(f"直链下载失败（HTTP {status}）")
+                announced = response.headers.get("content-length")
+                if announced:
+                    try:
+                        announced_size = int(announced)
+                    except ValueError as exc:
+                        raise RuntimeError("直链服务器返回了无效大小") from exc
+                    if announced_size < 0 or announced_size > max_bytes:
+                        raise RuntimeError("直链下载超过大小限制")
+                total = 0
+                with destination.open("wb") as handle:
+                    destination_touched = True
+                    async for chunk in response.aiter_bytes(_EXTERNAL_CHUNK_SIZE):
+                        total += len(chunk)
+                        if total > max_bytes:
                             raise RuntimeError("直链下载超过大小限制")
-                    total = 0
-                    with destination.open("wb") as handle:
-                        destination_touched = True
-                        async for chunk in response.aiter_bytes(_EXTERNAL_CHUNK_SIZE):
-                            total += len(chunk)
-                            if total > max_bytes:
-                                raise RuntimeError("直链下载超过大小限制")
-                            handle.write(chunk)
-                            if on_progress is not None:
-                                on_progress(total)
-                    return total
-                finally:
+                        handle.write(chunk)
+                        if on_progress is not None:
+                            on_progress(total)
+                return total
+            finally:
+                try:
                     if response is not None:
                         await response.aclose()
+                finally:
+                    await client.aclose()
     except Exception:
         if destination_touched:
             destination.unlink(missing_ok=True)

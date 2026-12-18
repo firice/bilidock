@@ -15,7 +15,7 @@ install:
 
 dev:
 	@echo '后端: http://127.0.0.1:8088  前端: http://127.0.0.1:5199'
-	BILIDOCK_DATA_DIR=./data .venv/bin/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8088 --reload & \
+	BILIDOCK_DATA_DIR=./data BILIDOCK_CORS_ORIGINS=http://127.0.0.1:5199,http://localhost:5199 .venv/bin/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8088 --reload & \
 	 cd frontend && $(PNPM) dev
 
 test:

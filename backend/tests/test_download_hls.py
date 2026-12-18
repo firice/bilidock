@@ -4,6 +4,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -144,10 +145,12 @@ async def test_external_download_validates_redirects_closes_responses_and_strips
     }
     requests: list[httpx.Request] = []
     validated: list[tuple[str, tuple[str, ...] | None]] = []
+    pinned: list[tuple[str, str, float]] = []
     closed: list[str] = []
 
-    async def fake_validate(url, *, allowed_hosts=None, **_kwargs):
+    async def fake_resolve(url, *, allowed_hosts=None, **_kwargs):
         validated.append((url, allowed_hosts))
+        return urlsplit(url), "93.184.216.34"
 
     class FakeResponse:
         def __init__(self, url, status, headers, body):
@@ -163,14 +166,7 @@ async def test_external_download_validates_redirects_closes_responses_and_strips
             closed.append(self.url)
 
     class FakeClient:
-        def __init__(self, **kwargs):
-            assert kwargs["follow_redirects"] is False
-            assert kwargs["cookies"] == {}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
+        async def aclose(self):
             return None
 
         def build_request(self, method, url, headers=None):
@@ -186,8 +182,12 @@ async def test_external_download_validates_redirects_closes_responses_and_strips
             status, headers, body = responses[str(request.url)]
             return FakeResponse(str(request.url), status, headers, body)
 
-    monkeypatch.setattr(downloads_module, "validate_remote_url", fake_validate)
-    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    def fake_pinned(parts, ip, timeout):
+        pinned.append((parts.hostname or "", ip, timeout))
+        return FakeClient()
+
+    monkeypatch.setattr(downloads_module, "resolve_public_host", fake_resolve)
+    monkeypatch.setattr(downloads_module, "_pinned_client", fake_pinned)
     target = tmp_path / "video.mp4"
     size = await downloads_module._download_external_file(
         "https://upos-sz.bilivideo.com/start",
@@ -205,6 +205,7 @@ async def test_external_download_validates_redirects_closes_responses_and_strips
     assert target.read_bytes() == b"video!"
     assert [url for url, _ in validated] == list(responses)
     assert all(hosts for _, hosts in validated)
+    assert [ip for _, ip, _ in pinned] == ["93.184.216.34"] * len(responses)
     assert closed == list(responses)
     for request in requests:
         assert request.headers.get("Referer") == "https://www.bilibili.com/"
@@ -221,11 +222,12 @@ async def test_external_download_rejects_untrusted_redirect_before_request(monke
     requested: list[str] = []
     closed: list[str] = []
 
-    async def fake_validate(url, *, allowed_hosts=None, **_kwargs):
+    async def fake_resolve(url, *, allowed_hosts=None, **_kwargs):
         assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
         validated.append(url)
         if url == target_url:
             raise UnsafeUrl("目标域名不在允许列表中")
+        return urlsplit(url), "93.184.216.34"
 
     class FakeResponse:
         status_code = 302
@@ -235,13 +237,7 @@ async def test_external_download_rejects_untrusted_redirect_before_request(monke
             closed.append(start_url)
 
     class FakeClient:
-        def __init__(self, **_kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
+        async def aclose(self):
             return None
 
         def build_request(self, method, url, headers=None):
@@ -252,8 +248,8 @@ async def test_external_download_rejects_untrusted_redirect_before_request(monke
             requested.append(str(request.url))
             return FakeResponse()
 
-    monkeypatch.setattr(downloads_module, "validate_remote_url", fake_validate)
-    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(downloads_module, "resolve_public_host", fake_resolve)
+    monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeClient())
     with pytest.raises(UnsafeUrl, match="允许列表"):
         await downloads_module._download_external_file(start_url, tmp_path / "blocked.mp4")
 
@@ -272,8 +268,9 @@ async def test_external_download_enforces_redirect_limit(monkeypatch, tmp_path):
     requested: list[str] = []
     closed: list[str] = []
 
-    async def allow_test_url(_url, *, allowed_hosts=None, **_kwargs):
+    async def allow_test_url(url, *, allowed_hosts=None, **_kwargs):
         assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+        return urlsplit(url), "93.184.216.34"
 
     class FakeResponse:
         status_code = 302
@@ -286,13 +283,7 @@ async def test_external_download_enforces_redirect_limit(monkeypatch, tmp_path):
             closed.append(self.url)
 
     class FakeClient:
-        def __init__(self, **_kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
+        async def aclose(self):
             return None
 
         def build_request(self, method, url, headers=None):
@@ -304,8 +295,8 @@ async def test_external_download_enforces_redirect_limit(monkeypatch, tmp_path):
             requested.append(url)
             return FakeResponse(url)
 
-    monkeypatch.setattr(downloads_module, "validate_remote_url", allow_test_url)
-    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(downloads_module, "resolve_public_host", allow_test_url)
+    monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeClient())
     with pytest.raises(RuntimeError, match="重定向次数过多"):
         await downloads_module._download_external_file(
             urls[0], tmp_path / "too-many.mp4", max_redirects=1
@@ -319,8 +310,9 @@ async def test_external_download_enforces_redirect_limit(monkeypatch, tmp_path):
 async def test_external_download_enforces_streamed_size_limit_and_cleans_partial_file(monkeypatch, tmp_path):
     closed: list[bool] = []
 
-    async def allow_test_url(_url, *, allowed_hosts=None, **_kwargs):
+    async def allow_test_url(url, *, allowed_hosts=None, **_kwargs):
         assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+        return urlsplit(url), "93.184.216.34"
 
     class FakeResponse:
         status_code = 200
@@ -334,13 +326,7 @@ async def test_external_download_enforces_streamed_size_limit_and_cleans_partial
             closed.append(True)
 
     class FakeClient:
-        def __init__(self, **_kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
+        async def aclose(self):
             return None
 
         def build_request(self, method, url, headers=None):
@@ -350,8 +336,8 @@ async def test_external_download_enforces_streamed_size_limit_and_cleans_partial
             assert stream is True
             return FakeResponse()
 
-    monkeypatch.setattr(downloads_module, "validate_remote_url", allow_test_url)
-    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(downloads_module, "resolve_public_host", allow_test_url)
+    monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeClient())
     target = tmp_path / "oversized.mp4"
     with pytest.raises(RuntimeError, match="大小限制"):
         await downloads_module._download_external_file(

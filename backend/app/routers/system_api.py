@@ -14,6 +14,7 @@ from ..asr import translate_providers as providers_mod
 from ..bili.errors import BiliError
 from ..bili.video import DEFAULT_SPONSOR_CATEGORIES, SPONSOR_CATEGORIES, SPONSOR_SERVER
 from ..config import Settings
+from ..media_token import normalise_image_url
 from ..store import Store
 
 router = APIRouter(prefix="/api", tags=["system"])
@@ -56,6 +57,19 @@ def _store(request: Request) -> Store:
 def _prefs(store: Store) -> dict[str, Any]:
     saved = store.get("prefs") or {}
     return {**DEFAULT_PREFS, **(saved if isinstance(saved, dict) else {})}
+
+
+def _normalise_cover(item: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    result = dict(item)
+    result["cover"] = normalise_image_url(result.get("cover"), settings.secret_key)
+    return result
+
+
+def _normalise_playlist(item: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    result = dict(item)
+    if "items" in item:
+        result["items"] = [_normalise_cover(row, settings) for row in (item.get("items") or [])]
+    return result
 
 
 class PrefsUpdate(BaseModel):
@@ -352,7 +366,8 @@ async def me(request: Request):
 @router.get("/history")
 async def history(request: Request, limit: int = Query(200, ge=1, le=1000)):
     store = _store(request)
-    return {"items": store.list_history(limit), "total": store.count("history")}
+    settings = _settings(request)
+    return {"items": [_normalise_cover(item, settings) for item in store.list_history(limit)], "total": store.count("history")}
 
 
 @router.post("/history")
@@ -375,7 +390,8 @@ async def clear_history(request: Request):
 
 @router.get("/favorites")
 async def favorites(request: Request):
-    return {"items": _store(request).list_favorites()}
+    settings = _settings(request)
+    return {"items": [_normalise_cover(item, settings) for item in _store(request).list_favorites()]}
 
 
 @router.post("/favorites")
@@ -503,7 +519,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
 
 @router.get("/playlists")
 async def playlists(request: Request):
-    return {"items": _store(request).list_playlists()}
+    settings = _settings(request)
+    return {"items": [_normalise_playlist(item, settings) for item in _store(request).list_playlists()]}
 
 
 @router.post("/playlists")
@@ -525,7 +542,7 @@ async def playlist(request: Request, playlist_id: int):
     item = _store(request).get_playlist(playlist_id)
     if not item:
         raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"})
-    return item
+    return _normalise_playlist(item, _settings(request))
 
 
 @router.patch("/playlists/{playlist_id}")
@@ -536,7 +553,7 @@ async def update_playlist(request: Request, playlist_id: int, payload: PlaylistU
         raise HTTPException(status_code=422, detail={"code": "invalid_playlist", "message": str(exc)}) from exc
     if not item:
         raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"})
-    return item
+    return _normalise_playlist(item, _settings(request))
 
 
 @router.delete("/playlists/{playlist_id}")
@@ -549,7 +566,8 @@ async def delete_playlist(request: Request, playlist_id: int):
 @router.post("/playlists/{playlist_id}/items")
 async def add_playlist_item(request: Request, playlist_id: int, payload: PlaylistItemPayload):
     try:
-        return _store(request).add_playlist_item(playlist_id, payload.model_dump())
+        item = _store(request).add_playlist_item(playlist_id, payload.model_dump())
+        return _normalise_cover(item, _settings(request))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"code": "playlist_not_found", "message": "列表不存在"}) from exc
 

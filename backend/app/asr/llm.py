@@ -328,9 +328,9 @@ async def chat(
 
     openai_key = str(getattr(settings, "openai_api_key", "") or "").strip()
     translate_key = str(getattr(settings, "translate_api_key", "") or "").strip()
-    # Summary and chat requests use the dedicated OpenAI-compatible settings.
-    # Translation keeps its own gateway when the translate provider is OpenAI.
-    use_translate_openai = use_translation_config
+    # Prefer the main OpenAI settings for summaries when configured; fall back
+    # to the translation gateway when it is the only configured OpenAI key.
+    use_translate_openai = use_translation_config or (provider == "openai" and not openai_key)
     api_key = translate_key if use_translate_openai else openai_key
     if provider == "bilibili" and not openai_key and not use_translation_config:
         system = "\n".join(m["content"] for m in messages if m.get("role") == "system")

@@ -190,6 +190,69 @@ async def test_summary_uses_main_openai_config_when_translation_key_is_present(m
     assert used == ["summary-model"]
 
 
+async def test_summary_and_chat_fall_back_to_translation_openai_config_when_main_key_is_missing(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    settings = _settings(
+        translate_provider="openai",
+        translate_api_base="https://translate.example.com/v1",
+        translate_api_key="translate-key",
+        translate_model="translation-model",
+        openai_chat_model="summary-model",
+        openai_api_key="",
+        openai_base_url="https://summary.example.com/v1",
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"summary": "summary", "key_points": ["point"], "chapters": []}
+                            )
+                        }
+                    }
+                ]
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            calls.append({"url": url, "headers": headers, "payload": json})
+            return Response()
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kwargs: Client())
+    result = await llm.summarize(
+        settings,
+        [llm.Segment(start=0, end=1, text="content")],
+    )
+
+    assert result["summary"] == "summary"
+    assert calls[0]["url"] == "https://translate.example.com/v1/chat/completions"
+    assert calls[0]["headers"]["Authorization"] == "Bearer translate-key"
+    assert calls[0]["payload"]["model"] == "summary-model"
+
+    chat_response = await llm.chat(settings, [{"role": "user", "content": "chat"}])
+    assert chat_response == json.dumps({"summary": "summary", "key_points": ["point"], "chapters": []})
+    assert calls[1]["url"] == calls[0]["url"]
+    assert calls[1]["headers"]["Authorization"] == calls[0]["headers"]["Authorization"]
+    assert calls[1]["payload"]["model"] == "translation-model"
+
+
 async def test_openai_translation_requires_independent_model():
     settings = _settings(translate_provider="openai", translate_model="")
     try:

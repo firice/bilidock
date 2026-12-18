@@ -171,6 +171,7 @@ async def test_history_roundtrip(api: httpx.AsyncClient):
     items = (await api.get("/api/history")).json()["items"]
     assert len(items) == 1
     assert items[0]["bvid"] == "BV1xx411c7mD"
+    assert items[0]["cover"] == ""
     assert items[0]["progress"] == pytest.approx(42.5)
 
     payload["progress"] = 99
@@ -207,6 +208,27 @@ async def test_favorites_roundtrip(api: httpx.AsyncClient):
     removed = await api.delete("/api/favorites/BV1xx411c7mD")
     assert removed.json() == {"ok": True, "isFavorite": False}
     assert (await api.get("/api/favorites")).json()["items"] == []
+
+
+async def test_playlist_legacy_cover_is_normalised(api: httpx.AsyncClient):
+    created = await api.post("/api/playlists", json={"name": "旧封面播放列表"})
+    assert created.status_code == 200
+    playlist_id = created.json()["id"]
+
+    added = await api.post(
+        f"/api/playlists/{playlist_id}/items",
+        json={"bvid": "BV1xx411c7mD", "title": "旧图片", "cover": "/img?u=abc"},
+    )
+    assert added.status_code == 200
+    assert added.json()["cover"] == ""
+
+    detail = await api.get(f"/api/playlists/{playlist_id}")
+    assert detail.json()["items"][0]["cover"] == ""
+
+    summary = await api.get("/api/playlists")
+    listed = next(item for item in summary.json()["items"] if item["id"] == playlist_id)
+    assert "items" not in listed
+    assert (await api.delete(f"/api/playlists/{playlist_id}")).json() == {"ok": True}
 
 
 async def test_agent_manifest_lists_tools_and_workflows(api: httpx.AsyncClient):

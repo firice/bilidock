@@ -15,7 +15,16 @@ from app.bili.parsers import (
     video_item_from_view,
 )
 from app.linkhandler import parse_url
-from app.media_token import ALLOWED_MEDIA_HOSTS, decode, image_proxied, is_allowed, proxied, sign, verify
+from app.media_token import (
+    ALLOWED_MEDIA_HOSTS,
+    decode,
+    image_proxied,
+    is_allowed,
+    normalise_image_url,
+    proxied,
+    sign,
+    verify,
+)
 
 SECRET = "unit-test-secret"
 
@@ -215,6 +224,15 @@ class TestMediaToken:
     def test_decode_rejects_invalid_base64(self):
         with pytest.raises(ValueError):
             decode("!!!not-base64!!!")
+
+    def test_normalise_image_url_upgrades_raw_and_legacy_urls(self):
+        raw = "https://i0.hdslb.com/bfs/archive/a.jpg"
+        signed = image_proxied(raw, SECRET)
+        legacy = signed.split("&sig=", 1)[0]
+
+        assert normalise_image_url(raw, SECRET) == signed
+        assert normalise_image_url(legacy, SECRET) == signed
+        assert normalise_image_url("https://evil.example/a.jpg", SECRET) == ""
 
     @pytest.mark.parametrize(
         "url,allowed",

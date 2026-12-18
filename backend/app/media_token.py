@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 from .url_security import UnsafeUrl, split_safe_url
 
@@ -60,6 +60,27 @@ def image_proxied(url: str, secret: str = "") -> str:
         return ""
     token = _b64(url.encode("utf-8"))
     return f"/img?u={token}&sig={sign(secret, url)}"
+
+
+def normalise_image_url(value: str | None, secret: str) -> str:
+    """Return a signed proxy URL for persisted raw or legacy image URLs."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    parts = urlsplit(text)
+    if parts.path == "/img":
+        query = parse_qs(parts.query)
+        token = (query.get("u") or [""])[0]
+        if not token:
+            return ""
+        try:
+            text = decode(token)
+        except ValueError:
+            return ""
+        parts = urlsplit(text)
+    if parts.scheme in {"http", "https"}:
+        return image_proxied(text, secret) if is_allowed(text) else ""
+    return text
 
 
 def verify(secret: str, url: str, sig: str) -> bool:
