@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,24 @@ _DOWNLOAD_CHUNK_SIZE = 64 * 1024
 _DOWNLOAD_CONNECT_TIMEOUT = 30.0
 _DOWNLOAD_READ_TIMEOUT = 15.0
 _DOWNLOAD_DNS_TIMEOUT = 5.0
+FFMPEG_PROTOCOL_WHITELIST = "file,pipe"
+_FFPROBE_TIMEOUT = 30
+_MAX_AUDIO_DURATION_SECONDS = 48 * 60 * 60
+_SNIFF_BYTES = 256 * 1024
+_SENSITIVE_REDIRECT_HEADERS = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "referer",
+    "origin",
+}
 _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="asr-dns")
 
 
@@ -198,8 +217,7 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
         if resp.status_code == 401:
             raise TranscribeError("远程 ASR 鉴权失败：API Key 无效")
         if resp.status_code >= 400:
-            body = resp.text[:500]
-            raise TranscribeError(f"远程 ASR 请求失败（HTTP {resp.status_code}）：{body}")
+            raise TranscribeError(f"远程 ASR 请求失败（HTTP {resp.status_code}）")
         try:
             return resp.json()
         except Exception as exc:
@@ -207,16 +225,26 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
 
 
 def _split_audio(src: Path, out_dir: Path, ffmpeg_bin: str, chunk_seconds: int) -> list[Path]:
+    if src.is_symlink() or (src.is_file() and _looks_like_manifest_or_text(src)):
+        raise AudioExtractionError("音频输入是媒体清单或不安全的链接")
     ffmpeg = _ffmpeg_path(ffmpeg_bin)
     pattern = str(out_dir / "chunk-%03d.mp3")
     cmd = [
         ffmpeg,
         "-hide_banner",
+        "-nostdin",
         "-loglevel",
         "error",
         "-y",
+        "-protocol_whitelist",
+        FFMPEG_PROTOCOL_WHITELIST,
         "-i",
         str(src),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
         "-f",
         "segment",
         "-segment_time",
@@ -325,6 +353,23 @@ def _download_client(host: str, ip: str, timeout: float) -> httpx.Client:
     )
 
 
+def _url_origin(value: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(value)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if not host or parts.scheme.lower() not in {"http", "https"}:
+            return None
+        return parts.scheme.lower(), host, parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return None
+
+
+def _headers_for_redirect(headers: dict[str, str], current: str, target: str) -> dict[str, str]:
+    if _url_origin(current) == _url_origin(target):
+        return headers
+    return {key: value for key, value in headers.items() if key.lower() not in _SENSITIVE_REDIRECT_HEADERS}
+
+
 def safe_download_to_temp(
     src: str,
     headers: dict[str, str] | None = None,
@@ -334,7 +379,7 @@ def safe_download_to_temp(
     max_redirects: int = _MAX_AUDIO_REDIRECTS,
     allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
     allow_unlisted_https_redirects: bool = False,
-    require_audio_stream: bool = False,
+    require_audio_stream: bool = True,
     ffprobe_bin: str = "ffprobe",
 ) -> Path:
     """Download media without exposing redirects or manifests to ffmpeg.
@@ -354,6 +399,8 @@ def safe_download_to_temp(
     deadline = time.monotonic() + timeout
     current = str(src).strip()
     request_headers = {str(key): str(value) for key, value in (headers or {}).items()}
+    current_headers = request_headers
+    visited_urls: set[tuple[str, str, int, str, str]] = set()
     temp_path: Path | None = None
     redirects = 0
 
@@ -375,6 +422,17 @@ def safe_download_to_temp(
                 raise UnsafeUrl("动态音频重定向只允许 HTTPS 443 端口")
             if time.monotonic() >= deadline:
                 raise AudioExtractionError("下载音频超时")
+            current_parts = urlsplit(current)
+            current_key = (
+                current_parts.scheme.lower(),
+                (current_parts.hostname or "").lower().rstrip("."),
+                current_parts.port or (443 if current_parts.scheme.lower() == "https" else 80),
+                current_parts.path or "/",
+                current_parts.query,
+            )
+            if current_key in visited_urls:
+                raise AudioExtractionError("音频服务器重定向循环")
+            visited_urls.add(current_key)
 
             remaining = max(0.1, deadline - time.monotonic())
             try:
@@ -392,7 +450,7 @@ def safe_download_to_temp(
             active_client = _download_client(request_host, ip, remaining)
             response: httpx.Response | None = None
             try:
-                request = active_client.build_request("GET", current, headers=request_headers)
+                request = active_client.build_request("GET", current, headers=current_headers)
                 response = active_client.send(request, stream=True)
                 status = response.status_code
                 if status in _REDIRECT_STATUS_CODES:
@@ -402,18 +460,29 @@ def safe_download_to_temp(
                     redirects += 1
                     if redirects > max_redirects:
                         raise AudioExtractionError("音频服务器重定向次数过多")
-                    current = urljoin(current, location)
+                    target = urljoin(current, location)
+                    current_headers = _headers_for_redirect(current_headers, current, target)
+                    current = target
                     continue
-                if status < 200 or status >= 300:
+                if status != 200:
                     raise AudioExtractionError(f"下载音频失败（HTTP {status}）")
                 content_length = response.headers.get("content-length")
-                if content_length:
+                announced: int | None = None
+                if content_length is not None:
+                    content_length = str(content_length).strip()
+                    if not content_length or not all("0" <= char <= "9" for char in content_length):
+                        raise AudioExtractionError("音频服务器返回了无效大小")
                     try:
                         announced = int(content_length)
                     except ValueError as exc:
                         raise AudioExtractionError("音频服务器返回了无效大小") from exc
-                    if announced < 0 or announced > max_bytes:
+                    if announced <= 0 or announced > max_bytes:
                         raise AudioExtractionError("下载音频超过大小限制")
+                if response.headers.get("transfer-encoding") and content_length is not None:
+                    raise AudioExtractionError("音频服务器返回了冲突的长度信息")
+                content_encoding = str(response.headers.get("content-encoding") or "").strip().lower()
+                if content_encoding not in {"", "identity"}:
+                    raise AudioExtractionError("不支持压缩音频响应")
 
                 suffix = Path(urlsplit(current).path).suffix
                 if len(suffix) > 16 or not suffix[1:].isalnum():
@@ -430,7 +499,9 @@ def safe_download_to_temp(
                         handle.write(chunk)
                 if total <= 0:
                     raise AudioExtractionError("下载音频为空")
-                if _is_media_manifest(temp_path):
+                if announced is not None and total != announced:
+                    raise AudioExtractionError("下载音频长度与声明不一致")
+                if _looks_like_manifest_or_text(temp_path):
                     raise AudioExtractionError("远程响应是媒体清单或文本内容，不能当作音频文件直接下载")
                 if require_audio_stream:
                     _require_audio_stream(temp_path, ffprobe_bin)
@@ -461,12 +532,12 @@ def extract_audio(
     timeout: int = 900,
     allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
     allow_unlisted_https_redirects: bool = False,
-    require_audio_stream: bool = False,
+    require_audio_stream: bool = True,
     ffprobe_bin: str = "ffprobe",
 ) -> Path:
     dest = Path(dest)
-    if dest.exists() and dest.stat().st_size > 1024:
-        return dest
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise AudioExtractionError("音频输出路径不是普通文件")
     dest.parent.mkdir(parents=True, exist_ok=True)
     source = str(src)
     downloaded: Path | None = None
@@ -477,13 +548,18 @@ def extract_audio(
     if source_scheme not in {"", "http", "https"}:
         raise AudioExtractionError("只支持本地文件或 HTTP(S) 音频地址")
     is_remote = source_scheme in {"http", "https"}
-    if not is_remote and Path(source).is_file() and _is_media_manifest(Path(source)):
+    source_path = Path(source)
+    if not is_remote and source_path.is_symlink():
+        raise AudioExtractionError("音频输入不能是符号链接")
+    if not is_remote and not source_path.is_file():
+        raise AudioExtractionError("音频输入不是普通文件")
+    if not is_remote and Path(source).is_file() and _looks_like_manifest_or_text(Path(source)):
         raise AudioExtractionError("本地输入是媒体清单或文本内容，不能直接转写")
     if require_audio_stream and not is_remote:
         _require_audio_stream(source, ffprobe_bin)
     ffmpeg = _ffmpeg_path(ffmpeg_bin)
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
-    cmd.extend(["-protocol_whitelist", "file,crypto,data"])
+    cmd.extend(["-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST])
     if is_remote:
         try:
             downloaded = safe_download_to_temp(
@@ -504,7 +580,11 @@ def extract_audio(
             *cmd,
             "-i",
             source,
+            "-map",
+            "0:a:0",
             "-vn",
+            "-sn",
+            "-dn",
             "-ac",
             "1",
             "-ar",
@@ -541,6 +621,9 @@ def extract_audio(
 
 
 def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
+    local_path = Path(path)
+    if local_path.is_symlink() or not local_path.is_file() or _looks_like_manifest_or_text(local_path):
+        return 0.0
     probe = shutil.which(ffprobe_bin) or (ffprobe_bin if Path(ffprobe_bin).exists() else None)
     if not probe:
         return 0.0
@@ -550,6 +633,9 @@ def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
                 probe,
                 "-v",
                 "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                FFMPEG_PROTOCOL_WHITELIST,
                 "-show_entries",
                 "format=duration",
                 "-of",
@@ -558,7 +644,7 @@ def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
             ],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=_FFPROBE_TIMEOUT,
         )
         if proc.returncode != 0:
             return 0.0
@@ -577,48 +663,97 @@ def _require_audio_stream(path: str | Path, ffprobe_bin: str) -> None:
                 probe,
                 "-v",
                 "error",
+                "-nostdin",
                 "-protocol_whitelist",
-                "file,crypto,data",
+                FFMPEG_PROTOCOL_WHITELIST,
                 "-show_entries",
-                "stream=codec_type",
+                "format=format_name,duration:stream=codec_type,codec_name,channels,sample_rate,duration",
                 "-of",
                 "json",
                 str(path),
             ],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=_FFPROBE_TIMEOUT,
         )
         if proc.returncode != 0:
             raise AudioExtractionError("下载结果不是有效的音视频文件")
-        streams = json.loads(proc.stdout or "{}").get("streams") or []
+        payload = json.loads(proc.stdout or "{}")
+        if not isinstance(payload, dict):
+            raise AudioExtractionError("验证下载音频格式失败")
+        streams = payload.get("streams")
+        format_info = payload.get("format")
+        if not isinstance(streams, list) or not isinstance(format_info, dict):
+            raise AudioExtractionError("验证下载音频格式失败")
     except subprocess.TimeoutExpired as exc:
         raise AudioExtractionError("验证下载音频格式超时") from exc
     except AudioExtractionError:
         raise
     except (OSError, ValueError, TypeError) as exc:
         raise AudioExtractionError("验证下载音频格式失败") from exc
-    if not any((stream or {}).get("codec_type") == "audio" for stream in streams):
+    duration_raw = format_info.get("duration")
+    try:
+        duration = float(duration_raw)
+    except TypeError, ValueError:
+        duration = math.nan
+    if not math.isfinite(duration) or duration <= 0:
+        raise AudioExtractionError("音频文件时长无效或为空")
+    if duration > _MAX_AUDIO_DURATION_SECONDS:
+        raise AudioExtractionError("音频文件时长超过限制")
+    audio_streams = [stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"]
+    if not any(_audio_stream_is_usable(stream) for stream in audio_streams):
         raise AudioExtractionError("音频接口返回的文件不含音频流")
 
 
-def _is_media_manifest(path: str | Path) -> bool:
+def _audio_stream_is_usable(stream: dict[str, Any]) -> bool:
+    codec = str(stream.get("codec_name") or "").strip().lower()
+    if not codec or codec in {"unknown", "none"}:
+        return False
+    for key in ("channels", "sample_rate"):
+        value = stream.get(key)
+        if value in (None, "", "N/A"):
+            continue
+        try:
+            if float(value) <= 0:
+                return False
+        except TypeError, ValueError:
+            return False
+    return True
+
+
+def _looks_like_manifest_or_text(path: str | Path) -> bool:
     try:
         with Path(path).open("rb") as handle:
-            prefix = handle.read(64 * 1024)
+            prefix = handle.read(_SNIFF_BYTES)
     except OSError:
         return False
+    if prefix.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM", b"II*\x00", b"MM\x00*")):
+        return True
+    if prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP":
+        return True
+    if prefix.startswith(
+        (b"PK\x03\x04", b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"(\xb5/\xfd")
+    ):
+        return True
     if prefix.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = prefix.decode("utf-16", errors="ignore")
+    elif len(prefix) >= 8 and (
+        (prefix[1::2].count(0) >= len(prefix[1::2]) * 0.6) or (prefix[::2].count(0) >= len(prefix[::2]) * 0.6)
+    ):
+        text = prefix.decode("utf-16-le" if prefix[1] == 0 else "utf-16-be", errors="ignore")
     else:
-        text = prefix.decode("utf-8-sig", errors="ignore")
+        try:
+            text = prefix.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return False
     normalized = text.lstrip("\ufeff \t\r\n")
     if not normalized:
-        return bool(prefix)
+        return False
     upper = normalized.upper()
-    return upper.startswith(("#EXTM3U", "FFCONCAT VERSION", "[PLAYLIST]", "[REFERENCE]", "<?XML", "<ASX", "<SMIL")) or (
-        upper.startswith("<")
-    )
+    if upper.startswith(("#EXTM3U", "FFCONCAT VERSION", "[PLAYLIST]", "[REFERENCE]", "<", "{", "[")):
+        return True
+    sample = normalized[:512]
+    return bool(sample) and all(char.isprintable() or char.isspace() for char in sample) and "\x00" not in sample
 
 
 def _credentials(settings, engine_id: str) -> dict[str, str]:

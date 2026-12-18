@@ -8,12 +8,19 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .asr.engine import FFMPEG_PROTOCOL_WHITELIST, _looks_like_manifest_or_text
+
 _SILENCE_START = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
 _SILENCE_END = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
 
 
 class RuleError(RuntimeError):
     pass
+
+
+def _validate_local_media_input(path: Path) -> None:
+    if path.is_symlink() or (path.is_file() and _looks_like_manifest_or_text(path)):
+        raise RuleError("媒体输入是清单、文本或不安全的链接")
 
 
 def detect_silences(
@@ -23,15 +30,24 @@ def detect_silences(
     noise_db: float = -32.0,
     min_seconds: float = 0.8,
 ) -> list[tuple[float, float]]:
+    _validate_local_media_input(audio_path)
 
     cmd = [
         ffmpeg_bin,
         "-hide_banner",
+        "-nostdin",
         "-nostats",
         "-loglevel",
         "info",
+        "-protocol_whitelist",
+        FFMPEG_PROTOCOL_WHITELIST,
         "-i",
         str(audio_path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
         "-af",
         f"silencedetect=noise={noise_db}dB:d={min_seconds}",
         "-f",
@@ -44,6 +60,9 @@ def detect_silences(
         raise RuleError(f"找不到 ffmpeg（{ffmpeg_bin}），无法检测静音") from exc
     except subprocess.TimeoutExpired as exc:
         raise RuleError("检测静音超时") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or "")[-400:].strip()
+        raise RuleError(f"检测静音失败：{detail or '未知错误'}")
     log = f"{proc.stderr or ''}\n{proc.stdout or ''}"
     ranges: list[tuple[float, float]] = []
     start: float | None = None
@@ -98,11 +117,33 @@ def keep_ranges(duration: float, removed: Iterable[tuple[float, float]]) -> list
 
 
 def cut_audio(src: Path, out: Path, keep: list[tuple[float, float]], ffmpeg_bin: str) -> Path:
+    _validate_local_media_input(src)
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        raise RuleError("音频输出路径不是普通文件")
 
     if not keep:
         raise RuleError("没有可保留的音频片段")
     if len(keep) == 1 and keep[0][0] <= 0.01:
-        cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-c", "copy", str(out)]
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            FFMPEG_PROTOCOL_WHITELIST,
+            "-i",
+            str(src),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-c",
+            "copy",
+            str(out),
+        ]
     else:
         parts = []
         for index, (start, end) in enumerate(keep):
@@ -112,11 +153,17 @@ def cut_audio(src: Path, out: Path, keep: list[tuple[float, float]], ffmpeg_bin:
         cmd = [
             ffmpeg_bin,
             "-hide_banner",
+            "-nostdin",
             "-loglevel",
             "error",
             "-y",
+            "-protocol_whitelist",
+            FFMPEG_PROTOCOL_WHITELIST,
             "-i",
             str(src),
+            "-vn",
+            "-sn",
+            "-dn",
             "-filter_complex",
             filter_complex,
             "-map",

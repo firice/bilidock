@@ -68,11 +68,23 @@ def test_detect_silences_parses_ffmpeg_log(monkeypatch, tmp_path):
     assert ranges == [(5.5, 8.2), (30.0, 33.0)]
     joined = " ".join(captured["cmd"])
     assert "silencedetect=noise=-30dB:d=1.5" in joined
+    assert captured["cmd"][captured["cmd"].index("-protocol_whitelist") + 1] == "file,pipe"
+    assert captured["cmd"][captured["cmd"].index("-map") + 1] == "0:a:0"
 
 
 def test_detect_silences_missing_ffmpeg_raises(tmp_path):
     with pytest.raises(media_rules.RuleError):
         media_rules.detect_silences(tmp_path / "a.mp3", "/nonexistent/ffmpeg")
+
+
+def test_detect_silences_reports_ffmpeg_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="decoder failed"),
+    )
+    with pytest.raises(media_rules.RuleError, match="检测静音失败"):
+        media_rules.detect_silences(tmp_path / "a.mp3", "ffmpeg")
 
 
 def test_cut_audio_copy_path_when_nothing_cut(monkeypatch, tmp_path):
@@ -88,6 +100,8 @@ def test_cut_audio_copy_path_when_nothing_cut(monkeypatch, tmp_path):
     media_rules.cut_audio(tmp_path / "in.m4a", out, [(0.0, 60.0)], "ffmpeg")
     assert "-c" in captured["cmd"] and "copy" in captured["cmd"]
     assert "-filter_complex" not in captured["cmd"]
+    assert captured["cmd"].count("-map") == 1
+    assert captured["cmd"][captured["cmd"].index("-map") + 1] == "0:a:0"
 
 
 def test_cut_audio_uses_concat_filter(monkeypatch, tmp_path):
@@ -105,6 +119,8 @@ def test_cut_audio_uses_concat_filter(monkeypatch, tmp_path):
     graph = captured["cmd"][captured["cmd"].index("-filter_complex") + 1]
     assert "atrim=start=0.000:end=10.000" in graph
     assert "concat=n=2:v=0:a=1" in graph
+    assert captured["cmd"].count("-map") == 1
+    assert captured["cmd"][captured["cmd"].index("-map") + 1] == "[out]"
 
 
 def test_cut_audio_reports_failure(monkeypatch, tmp_path):
