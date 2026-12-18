@@ -94,7 +94,7 @@ async def _probe_one(
                     except ValueError:
                         return 0
                 return 0
-            except (httpx.HTTPError, BiliError):
+            except httpx.HTTPError, BiliError:
                 return 0
             finally:
                 if response is not None:

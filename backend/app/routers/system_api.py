@@ -367,7 +367,10 @@ async def me(request: Request):
 async def history(request: Request, limit: int = Query(200, ge=1, le=1000)):
     store = _store(request)
     settings = _settings(request)
-    return {"items": [_normalise_cover(item, settings) for item in store.list_history(limit)], "total": store.count("history")}
+    return {
+        "items": [_normalise_cover(item, settings) for item in store.list_history(limit)],
+        "total": store.count("history"),
+    }
 
 
 @router.post("/history")

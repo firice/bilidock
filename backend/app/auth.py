@@ -157,7 +157,7 @@ def _parse_session_cookie(settings: Any, value: str | None) -> Session | None:
         decoded = _b64_decode(payload).decode("ascii")
         expiry_text, csrf_token, nonce = decoded.split(".", 2)
         expires_at = int(expiry_text)
-    except (ValueError, UnicodeDecodeError, base64.binascii.Error):
+    except ValueError, UnicodeDecodeError, base64.binascii.Error:
         return None
     if not csrf_token or not nonce or expires_at <= int(time.time()):
         return None
@@ -271,10 +271,7 @@ def is_public_path(request: Request) -> bool:
         return True
     # Signed media and cast URLs are intentionally usable by a video element,
     # a TV, or another device that does not share the browser session.
-    if method in {"GET", "HEAD"} and (
-        path in {"/img", "/media", "/media/hls"}
-        or path.startswith("/api/cast/")
-    ):
+    if method in {"GET", "HEAD"} and (path in {"/img", "/media", "/media/hls"} or path.startswith("/api/cast/")):
         return True
     return path == "/api/auth/session" and method == "POST"
 

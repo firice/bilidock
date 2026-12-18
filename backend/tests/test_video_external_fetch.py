@@ -31,13 +31,9 @@ class SubtitleClient:
             }
         }
 
-    async def fetch_bytes(
-        self, url: str, *, referer: str | None = None, timeout: float | None = None
-    ) -> bytes:
+    async def fetch_bytes(self, url: str, *, referer: str | None = None, timeout: float | None = None) -> bytes:
         self.fetches.append((url, referer, timeout))
-        return json.dumps(
-            {"body": [{"from": 0, "to": 1.25, "content": "测试字幕"}]}
-        ).encode()
+        return json.dumps({"body": [{"from": 0, "to": 1.25, "content": "测试字幕"}]}).encode()
 
 
 @pytest.mark.asyncio

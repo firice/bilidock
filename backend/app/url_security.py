@@ -15,10 +15,7 @@ def _host_is_allowed(host: str, allowed_hosts: tuple[str, ...] | None) -> bool:
         return True
     try:
         canonical = host.encode("idna").decode("ascii").lower().rstrip(".")
-        allowed = tuple(
-            item.encode("idna").decode("ascii").lower().rstrip(".")
-            for item in allowed_hosts
-        )
+        allowed = tuple(item.encode("idna").decode("ascii").lower().rstrip(".") for item in allowed_hosts)
     except UnicodeError as exc:
         raise UnsafeUrl("目标域名无效") from exc
     return any(canonical == item or canonical.endswith("." + item) for item in allowed)

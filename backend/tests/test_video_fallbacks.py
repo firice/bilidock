@@ -504,6 +504,7 @@ async def test_sponsor_segments_normalize_and_filter_upstream_data():
 async def test_sponsor_segments_fall_back_after_empty_server_response(monkeypatch):
     async def allow_test_endpoint(*args, **kwargs):
         return None
+
     monkeypatch.setattr(video_service, "validate_remote_url", allow_test_endpoint)
     primary = "https://primary.example/api/skipSegments"
     fallback = "https://fallback.example/api/skipSegments"

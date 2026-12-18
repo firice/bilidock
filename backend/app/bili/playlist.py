@@ -16,9 +16,7 @@ COLLECTION_PAGE_SIZE = 20
 MAX_COLLECTION_PAGES = 100
 
 
-def _owner(
-    meta: dict[str, Any], fallback: dict[str, Any] | None = None, *, secret: str = ""
-) -> dict[str, Any]:
+def _owner(meta: dict[str, Any], fallback: dict[str, Any] | None = None, *, secret: str = "") -> dict[str, Any]:
     fallback = fallback or {}
     upper = meta.get("upper") or {}
     return {

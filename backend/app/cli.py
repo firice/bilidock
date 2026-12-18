@@ -324,7 +324,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api", default=DEFAULT_API, help=f"BiliDock API 地址（默认 {DEFAULT_API}）")
     parser.add_argument("--json", action="store_true", help="输出 JSON（便于脚本/Agent 解析）")
     parser.add_argument("--quiet", action="store_true", help="不打印任务进度")
-    parser.add_argument("--token", default=os.environ.get("BILIDOCK_APP_TOKEN", ""), help="应用令牌；默认读取 BILIDOCK_APP_TOKEN 或 data/app.token")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("BILIDOCK_APP_TOKEN", ""),
+        help="应用令牌；默认读取 BILIDOCK_APP_TOKEN 或 data/app.token",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("health", help="服务与 ASR 引擎状态")

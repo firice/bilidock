@@ -216,9 +216,7 @@ async def test_summary_and_chat_fall_back_to_translation_openai_config_when_main
                 "choices": [
                     {
                         "message": {
-                            "content": json.dumps(
-                                {"summary": "summary", "key_points": ["point"], "chapters": []}
-                            )
+                            "content": json.dumps({"summary": "summary", "key_points": ["point"], "chapters": []})
                         }
                     }
                 ]

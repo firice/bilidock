@@ -67,16 +67,12 @@ def stat_of(stat: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
-def owner_of(
-    owner: dict[str, Any] | None, *, avatar_key: str = "face", secret: str = ""
-) -> dict[str, Any]:
+def owner_of(owner: dict[str, Any] | None, *, avatar_key: str = "face", secret: str = "") -> dict[str, Any]:
     owner = owner or {}
     return {
         "mid": parse_int(owner.get("mid") or owner.get("uid")),
         "name": owner.get("name") or owner.get("uname") or "",
-        "avatar": img(
-            owner.get(avatar_key) or owner.get("avatar") or owner.get("upic") or "", secret
-        ),
+        "avatar": img(owner.get(avatar_key) or owner.get("avatar") or owner.get("upic") or "", secret),
     }
 
 
@@ -212,10 +208,7 @@ def live_item(room: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
         "roomId": room_id,
         "title": strip_html(room.get("title")),
         "cover": img(
-            room.get("cover")
-            or room.get("cover_from_user")
-            or room.get("user_cover")
-            or room.get("system_cover"),
+            room.get("cover") or room.get("cover_from_user") or room.get("user_cover") or room.get("system_cover"),
             secret,
         ),
         "owner": {

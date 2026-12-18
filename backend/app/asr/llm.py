@@ -122,7 +122,12 @@ async def list_index_models(settings, *, force: bool = False) -> dict[str, Any]:
 
     now = time.time()
     cache_identity = (_base_of(settings), str(getattr(settings, "translate_api_key", "") or ""))
-    if not force and _MODEL_CACHE.get("identity") == cache_identity and _MODEL_CACHE["models"] and now - float(_MODEL_CACHE["stamp"] or 0) < INDEX_MODEL_TTL:
+    if (
+        not force
+        and _MODEL_CACHE.get("identity") == cache_identity
+        and _MODEL_CACHE["models"]
+        and now - float(_MODEL_CACHE["stamp"] or 0) < INDEX_MODEL_TTL
+    ):
         return {
             "models": _MODEL_CACHE["models"],
             "live": _MODEL_CACHE["live"],
@@ -372,7 +377,9 @@ async def chat(
         on_model(chosen_model)
     try:
         timeout = settings.translate_timeout if use_translate_openai else settings.openai_timeout
-        async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout), connect=20.0), follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(float(timeout), connect=20.0), follow_redirects=False
+        ) as client:
             headers = {"User-Agent": "BiliDock/1.1 (+https://github.com/)"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"

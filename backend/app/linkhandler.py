@@ -106,9 +106,7 @@ async def resolve(
             raise ValueError("短链接检测到循环重定向")
         seen.add(source)
         try:
-            status, location = await client.get_external_redirect(
-                parsed["url"], allowed_hosts=SHORTLINK_SOURCE_HOSTS
-            )
+            status, location = await client.get_external_redirect(parsed["url"], allowed_hosts=SHORTLINK_SOURCE_HOSTS)
         except UnsafeUrl as exc:
             raise ValueError("短链接地址不安全") from exc
         if status not in {301, 302, 303, 307, 308} or not location:

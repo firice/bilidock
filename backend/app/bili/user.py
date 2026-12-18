@@ -31,9 +31,7 @@ def app_sign(params: dict[str, Any]) -> str:
     return hashlib.md5((query + APP_SEC).encode("utf-8")).hexdigest()
 
 
-def parse_app_item(
-    item: dict[str, Any], owner: dict[str, Any] | None = None, *, secret: str = ""
-) -> dict[str, Any]:
+def parse_app_item(item: dict[str, Any], owner: dict[str, Any] | None = None, *, secret: str = "") -> dict[str, Any]:
     goto = item.get("goto") or ""
     aid = parse_int(item.get("param")) if goto == "av" else parse_int(item.get("aid") or item.get("param"))
     return video_item_from_archive(
@@ -271,8 +269,7 @@ async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
                 "count": parse_int(meta.get("total")),
                 "desc": meta.get("description") or "",
                 "items": [
-                    video_item_from_archive(a, secret=client.settings.secret_key)
-                    for a in season.get("archives") or []
+                    video_item_from_archive(a, secret=client.settings.secret_key) for a in season.get("archives") or []
                 ],
             }
         )
@@ -288,8 +285,7 @@ async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
                 "count": parse_int(meta.get("total")),
                 "desc": meta.get("description") or "",
                 "items": [
-                    video_item_from_archive(a, secret=client.settings.secret_key)
-                    for a in series.get("archives") or []
+                    video_item_from_archive(a, secret=client.settings.secret_key) for a in series.get("archives") or []
                 ],
             }
         )

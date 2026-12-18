@@ -116,6 +116,7 @@ async def test_external_redirect_returns_first_3xx_location(monkeypatch):
     assert response.closed is True
     assert external.closed is True
 
+
 @pytest.mark.asyncio
 async def test_open_media_pinned_owns_and_closes_fresh_client(monkeypatch):
     client = _client()
@@ -134,9 +135,7 @@ async def test_open_media_pinned_owns_and_closes_fresh_client(monkeypatch):
     monkeypatch.setattr(client_module, "resolve_public_host", resolve)
     monkeypatch.setattr(client_module, "_pinned_client", lambda *_args, **_kwargs: external)
 
-    owned = await client.open_media_pinned(
-        "https://upos-sz.bilivideo.com/video.m4s", "bytes=0-1"
-    )
+    owned = await client.open_media_pinned("https://upos-sz.bilivideo.com/video.m4s", "bytes=0-1")
     assert external.request is not None
     assert external.request.headers["range"] == "bytes=0-1"
     assert external.request.headers.get("cookie") is None

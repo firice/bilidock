@@ -108,6 +108,7 @@ async def _close_owned_client(client: Any) -> None:
     if exit_context is not None:
         await exit_context(None, None, None)
 
+
 WBI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 FINGERPRINT_URL = "https://api.bilibili.com/x/frontend/finger/spi"
 TICKET_URL = "https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket"
@@ -710,9 +711,7 @@ class BiliClient:
                     if response is not None:
                         await response.aclose()
 
-    async def fetch_bytes(
-        self, url: str, *, referer: str | None = None, timeout: float | None = None
-    ) -> bytes:
+    async def fetch_bytes(self, url: str, *, referer: str | None = None, timeout: float | None = None) -> bytes:
         headers = {"User-Agent": self._ua, "Accept": "*/*"}
         if referer:
             headers["Referer"] = referer

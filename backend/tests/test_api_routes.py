@@ -259,6 +259,7 @@ async def test_unknown_api_path_returns_json_error(api: httpx.AsyncClient):
 async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, settings, monkeypatch):
     url = "https://cn-xxx.bilivideo.com/video.m4s"
     from app.media_token import proxied
+
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
@@ -275,6 +276,7 @@ async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, setting
 
 async def test_hls_proxy_returns_502_when_upstream_connect_fails(api: httpx.AsyncClient, app, settings, monkeypatch):
     from app.media_token import proxied
+
     monkeypatch.setattr(
         socket,
         "getaddrinfo",

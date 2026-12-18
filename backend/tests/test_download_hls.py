@@ -298,9 +298,7 @@ async def test_external_download_enforces_redirect_limit(monkeypatch, tmp_path):
     monkeypatch.setattr(downloads_module, "resolve_public_host", allow_test_url)
     monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeClient())
     with pytest.raises(RuntimeError, match="重定向次数过多"):
-        await downloads_module._download_external_file(
-            urls[0], tmp_path / "too-many.mp4", max_redirects=1
-        )
+        await downloads_module._download_external_file(urls[0], tmp_path / "too-many.mp4", max_redirects=1)
 
     assert requested == urls[:2]
     assert closed == urls[:2]
@@ -340,9 +338,7 @@ async def test_external_download_enforces_streamed_size_limit_and_cleans_partial
     monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeClient())
     target = tmp_path / "oversized.mp4"
     with pytest.raises(RuntimeError, match="大小限制"):
-        await downloads_module._download_external_file(
-            "https://upos-sz.bilivideo.com/video.mp4", target, max_bytes=6
-        )
+        await downloads_module._download_external_file("https://upos-sz.bilivideo.com/video.mp4", target, max_bytes=6)
 
     assert closed == [True]
     assert not target.exists()
@@ -357,9 +353,7 @@ def test_mixed_download_uses_safe_external_stream_helper(settings, store, ctx, m
         return {"rawUrl": raw_url, "quality": 80, "size": 2048}
 
     async def fake_download(url, destination, *, headers, max_redirects, on_progress):
-        requested.append(
-            {"url": url, "headers": headers, "max_redirects": max_redirects}
-        )
+        requested.append({"url": url, "headers": headers, "max_redirects": max_redirects})
         destination.write_bytes(b"v" * 2048)
         on_progress(2048)
         return 2048

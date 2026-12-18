@@ -82,7 +82,11 @@ async def get_season(client: BiliClient, season_id: int | None = None, ep_id: in
         "newEp": new_ep.get("desc") or "",
         "episodes": episodes,
         "currentEp": current_ep,
-        "upInfo": {"mid": parse_int(up.get("mid")), "name": up.get("uname") or "", "avatar": img(up.get("avatar"), client.settings.secret_key)},
+        "upInfo": {
+            "mid": parse_int(up.get("mid")),
+            "name": up.get("uname") or "",
+            "avatar": img(up.get("avatar"), client.settings.secret_key),
+        },
         "seasons": [
             {
                 "seasonId": parse_int(s.get("season_id")),
