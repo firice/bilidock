@@ -13,9 +13,10 @@ const props = defineProps({
 const emit = defineEmits(['load'])
 const el = ref(null)
 let observer = null
+let isIntersecting = false
 
-function trigger() {
-  if (props.disabled || props.loading || !props.hasMore) return
+function trigger(force = false) {
+  if (props.disabled || props.loading || !props.hasMore || (props.error && !force)) return
   emit('load')
 }
 
@@ -23,7 +24,8 @@ function observe() {
   if (!el.value || typeof IntersectionObserver === 'undefined') return
   observer = new IntersectionObserver(
     (entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) trigger()
+      isIntersecting = entries.some((entry) => entry.isIntersecting)
+      if (isIntersecting) trigger()
     },
     { rootMargin: '240px 0px' }
   )
@@ -38,8 +40,15 @@ onBeforeUnmount(() => {
 })
 watch(el, () => {
   if (observer) observer.disconnect()
+  isIntersecting = false
   if (!props.manual) observe()
 })
+watch(
+  () => [props.loading, props.hasMore, props.disabled],
+  () => {
+    if (isIntersecting) trigger()
+  }
+)
 </script>
 
 <template>
@@ -50,7 +59,7 @@ watch(el, () => {
     </div>
     <template v-else-if="error">
       <p class="sentinel-error">{{ error }}</p>
-      <button class="btn btn-sm" type="button" @click="trigger">重新加载</button>
+      <button class="btn btn-sm" type="button" @click="trigger(true)">重新加载</button>
     </template>
     <button v-else-if="hasMore" class="btn btn-sm btn-ghost" type="button" @click="trigger">
       加载更多

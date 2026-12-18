@@ -1,16 +1,17 @@
 <script setup>
 
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorCard from '../components/ErrorCard.vue'
+import InfiniteSentinel from '../components/InfiniteSentinel.vue'
 import VideoGrid from '../components/VideoGrid.vue'
 import BatchDownloadDialog from '../components/BatchDownloadDialog.vue'
 import BatchAsrDialog from '../components/BatchAsrDialog.vue'
 import { api, isAborted } from '../api'
 import { seedFromPlaylist, upNext } from '../composables/useUpNext'
-import { store, toast } from '../store'
+import { store } from '../store'
 import { formatCount } from '../utils/format'
 
 const route = useRoute()
@@ -18,8 +19,11 @@ const data = ref(null)
 const loading = ref(true)
 const error = ref('')
 const page = ref(1)
+const moreError = ref('')
 const showBatch = ref(false)
 const showBatchAsr = ref(false)
+let requestId = 0
+let requestController = null
 
 const batchTarget = computed(() => ({
   kind: kind.value,
@@ -47,11 +51,29 @@ const historyMap = computed(() => {
 })
 
 async function load(reset = true) {
+  if (reset) {
+    if (requestController) requestController.abort()
+    page.value = 1
+    data.value = null
+    moreError.value = ''
+  }
+  const activeRequestId = ++requestId
+  const requestKind = kind.value
+  const requestPlaylistId = id.value
+  const requestMid = mid.value
+  const controller = new AbortController()
+  requestController = controller
   loading.value = true
   error.value = ''
-  if (reset) page.value = 1
   try {
-    data.value = await api.playlist(kind.value, id.value, { mid: mid.value, page: page.value })
+    const result = await api.playlist(
+      requestKind,
+      requestPlaylistId,
+      { mid: requestMid, page: page.value },
+      { signal: controller.signal }
+    )
+    if (activeRequestId !== requestId) return
+    data.value = result
 
     seedFromPlaylist({
       kind: kind.value,
@@ -61,19 +83,36 @@ async function load(reset = true) {
       items: (data.value && data.value.items) || []
     })
   } catch (err) {
-    if (!isAborted(err)) error.value = err.message || '播放列表加载失败'
+    if (activeRequestId === requestId && !isAborted(err)) error.value = err.message || '播放列表加载失败'
   } finally {
-    loading.value = false
+    if (activeRequestId === requestId) {
+      loading.value = false
+      requestController = null
+    }
   }
 }
 
 async function loadMore() {
   if (!data.value || !data.value.hasMore || loading.value) return
+  const activeRequestId = ++requestId
+  const requestKind = kind.value
+  const requestPlaylistId = id.value
+  const requestMid = mid.value
+  const nextPage = page.value + 1
+  const controller = new AbortController()
+  requestController = controller
+  moreError.value = ''
   loading.value = true
   try {
-    page.value += 1
-    const next = await api.playlist(kind.value, id.value, { mid: mid.value, page: page.value })
+    const next = await api.playlist(
+      requestKind,
+      requestPlaylistId,
+      { mid: requestMid, page: nextPage },
+      { signal: controller.signal }
+    )
+    if (activeRequestId !== requestId) return
     data.value = { ...next, items: (data.value.items || []).concat(next.items || []) }
+    page.value = nextPage
     seedFromPlaylist({
       kind: kind.value,
       id: id.value,
@@ -82,14 +121,21 @@ async function loadMore() {
       items: data.value.items || []
     })
   } catch (err) {
-    if (!isAborted(err)) toast(err.message || '加载更多失败', 'error')
+    if (activeRequestId === requestId && !isAborted(err)) moreError.value = err.message || '加载更多失败'
   } finally {
-    loading.value = false
+    if (activeRequestId === requestId) {
+      loading.value = false
+      requestController = null
+    }
   }
 }
 
 onMounted(() => load(true))
 watch(() => [route.params.kind, route.params.id, route.query.mid], () => load(true))
+onBeforeUnmount(() => {
+  requestId += 1
+  if (requestController) requestController.abort()
+})
 </script>
 
 <template>
@@ -129,13 +175,13 @@ watch(() => [route.params.kind, route.params.id, route.query.mid], () => load(tr
       <BatchDownloadDialog v-if="showBatch" :playlist="batchTarget" @close="showBatch = false" />
       <BatchAsrDialog v-if="showBatchAsr" :playlist="batchTarget" @close="showBatchAsr = false" />
 
-      <div v-if="data && data.hasMore" class="more-row">
-        <button class="btn btn-sm" type="button" :disabled="loading" @click="loadMore">
-          <span v-if="loading" class="spinner" style="width: 14px; height: 14px" />
-          <AppIcon v-else name="chevron-down" :size="14" />
-          加载更多
-        </button>
-      </div>
+      <InfiniteSentinel
+        v-if="data"
+        :has-more="data.hasMore"
+        :loading="loading"
+        :error="moreError"
+        @load="loadMore"
+      />
     </template>
   </div>
 </template>
@@ -184,10 +230,6 @@ watch(() => [route.params.kind, route.params.id, route.query.mid], () => load(tr
 .hero-owner {
   color: var(--brand-blue);
   text-decoration: none;
-}
-.more-row {
-  display: flex;
-  justify-content: center;
 }
 .queued-hint {
   display: inline-flex;

@@ -122,12 +122,21 @@ async def _videos_app(client: BiliClient, mid: int, order: str, last_aid: int = 
     raw_items = data.get("item") or []
     owner = {"mid": mid, "name": "", "face": ""}
     items = [parse_app_item(item, owner) for item in raw_items]
+    has_next = data.get("has_next")
+    next_aid = 0
+    for raw_item, parsed_item in reversed(list(zip(raw_items, items, strict=False))):
+        if not parsed_item["bvid"]:
+            continue
+        next_aid = parse_int(raw_item.get("param")) or parse_int(parsed_item.get("aid"))
+        if next_aid:
+            break
+    has_more = bool(has_next) if has_next is not None else len(raw_items) >= (19 if last_aid else 20)
+    if last_aid and next_aid == last_aid:
+        has_more = False
     return {
         "items": [i for i in items if i["bvid"]],
-        "lastAid": parse_int(raw_items[-1].get("param"))
-        if raw_items and raw_items[-1].get("goto") == "av"
-        else (items[-1]["aid"] if items else 0),
-        "hasMore": len(raw_items) >= 20,
+        "lastAid": next_aid,
+        "hasMore": has_more,
     }
 
 
@@ -145,7 +154,12 @@ async def _videos_search(
     archives = data.get("archives") or []
     owner = {"mid": mid, "name": profile.get("name", ""), "face": profile.get("avatar", "")}
     items = [video_item_from_archive(a, owner=owner) for a in archives]
-    return {"items": [i for i in items if i["bvid"]], "hasMore": len(archives) >= 20}
+    page_info = data.get("page") or {}
+    total = parse_int(page_info.get("total"))
+    page_size = parse_int(page_info.get("size"), 20) or 20
+    current_page = parse_int(page_info.get("num"), page) or page
+    has_more = current_page * page_size < total if total else len(archives) >= page_size
+    return {"items": [i for i in items if i["bvid"]], "hasMore": has_more}
 
 
 async def get_videos(
@@ -191,26 +205,58 @@ async def get_videos(
             referer="https://space.bilibili.com/",
             what="用户投稿",
         )
-        vlist = ((payload.get("data") or {}).get("list") or {}).get("vlist") or []
+        response_data = payload.get("data") or {}
+        vlist = (response_data.get("list") or {}).get("vlist") or []
+        page_info = response_data.get("page") or {}
         owner = {"mid": mid, "name": (profile or {}).get("name", ""), "face": (profile or {}).get("avatar", "")}
         items = [video_item_from_archive(v, owner=owner) for v in vlist]
-        return {"items": items, "page": page, "order": order, "hasMore": len(vlist) >= 25, "lastAid": 0}
+        total = parse_int(page_info.get("count") or page_info.get("total"))
+        page_size = parse_int(page_info.get("ps") or page_info.get("page_size"), 25) or 25
+        current_page = parse_int(page_info.get("pn") or page_info.get("page"), page) or page
+        has_more = current_page * page_size < total if total else len(vlist) >= page_size
+        return {"items": items, "page": page, "order": order, "hasMore": has_more, "lastAid": 0}
     except (RiskControlError, UpstreamError) as exc:
         errors.append(str(exc))
     raise RiskControlError("B 站暂时限制了该 UP 主投稿列表的访问，请登录后重试")
 
 
 async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
-    payload = await client.get_json(
-        SEASONS_SERIES_URL,
-        params={"mid": mid, "page_num": 1, "page_size": 20, "web_location": 333.1387},
-        referer="https://space.bilibili.com/",
-        what="合集与系列",
-    )
-    data = payload.get("data") or {}
-    lists = data.get("items_lists") or {}
+    seasons: list[dict[str, Any]] = []
+    series_items: list[dict[str, Any]] = []
+    page_num = 1
+    page_size = 20
+    seen_pages: set[tuple[int, int, int]] = set()
+    while page_num <= 100:
+        payload = await client.get_json(
+            SEASONS_SERIES_URL,
+            params={"mid": mid, "page_num": page_num, "page_size": page_size, "web_location": 333.1387},
+            referer="https://space.bilibili.com/",
+            what="合集与系列",
+        )
+        data = payload.get("data") or {}
+        lists = data.get("items_lists") or {}
+        page_info = lists.get("page") or {}
+        page_seasons = lists.get("seasons_list") or []
+        page_series = lists.get("series_list") or []
+        total = parse_int(page_info.get("total"))
+        response_size = parse_int(page_info.get("page_size"), page_size) or page_size
+        current_page = parse_int(page_info.get("page_num"), page_num) or page_num
+        page_key = (current_page, total, response_size)
+        if page_key in seen_pages:
+            break
+        seen_pages.add(page_key)
+        seasons.extend(page_seasons)
+        series_items.extend(page_series)
+        if not page_seasons and not page_series:
+            break
+        if total and current_page * response_size >= total:
+            break
+        if not total and len(page_seasons) + len(page_series) < response_size:
+            break
+        page_num += 1
+
     out: list[dict[str, Any]] = []
-    for season in lists.get("seasons_list") or []:
+    for season in seasons:
         meta = season.get("meta") or {}
         out.append(
             {
@@ -224,7 +270,7 @@ async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
                 "items": [video_item_from_archive(a) for a in season.get("archives") or []],
             }
         )
-    for series in lists.get("series_list") or []:
+    for series in series_items:
         meta = series.get("meta") or {}
         out.append(
             {

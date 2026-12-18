@@ -1,6 +1,6 @@
 <script setup>
 
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -19,67 +19,110 @@ const loading = ref(true)
 const error = ref('')
 const tab = ref('videos')
 const order = ref('pubdate')
-const videos = reactive({ items: [], page: 0, hasMore: true, loading: false, error: '' })
+const videos = reactive({ items: [], page: 0, lastAid: 0, hasMore: true, loading: false, error: '' })
 const playlists = ref([])
 const playlistsLoaded = ref(false)
+const playlistsLoading = ref(false)
+const playlistsError = ref('')
 
 const mid = computed(() => Number(route.params.mid) || 0)
 const levels = computed(() => (user.value && user.value.level) || 0)
+let userRequestId = 0
+let userRequestController = null
+let videosRequestId = 0
+let videosRequestController = null
+let playlistsRequestId = 0
+let playlistsRequestController = null
 
 async function loadUser() {
+  if (userRequestController) userRequestController.abort()
+  const requestId = ++userRequestId
+  const requestMid = mid.value
+  const controller = new AbortController()
+  userRequestController = controller
   loading.value = true
   error.value = ''
   try {
-    user.value = await api.user(mid.value)
+    const result = await api.user(requestMid, { signal: controller.signal })
+    if (requestId === userRequestId) user.value = result
   } catch (err) {
-    if (!isAborted(err)) error.value = err.message || 'UP 主信息加载失败'
+    if (requestId === userRequestId && !isAborted(err)) error.value = err.message || 'UP 主信息加载失败'
   } finally {
-    loading.value = false
+    if (requestId === userRequestId) {
+      loading.value = false
+      userRequestController = null
+    }
   }
 }
 
 async function loadVideos(reset = false) {
-  if (videos.loading) return
-  if (!reset && !videos.hasMore) return
+  if (!reset && (videos.loading || !videos.hasMore)) return
+  if (reset) {
+    if (videosRequestController) videosRequestController.abort()
+    videos.items = []
+    videos.page = 0
+    videos.hasMore = true
+    videos.lastAid = 0
+  }
+  const requestId = ++videosRequestId
+  const requestMid = mid.value
+  const requestOrder = order.value
+  const controller = new AbortController()
+  videosRequestController = controller
   videos.loading = true
   videos.error = ''
   const nextPage = reset ? 1 : videos.page + 1
   try {
-    const data = await api.userVideos(mid.value, {
+    const data = await api.userVideos(requestMid, {
       page: nextPage,
-      order: order.value,
+      order: requestOrder,
       lastAid: reset ? 0 : videos.lastAid
-    })
+    }, { signal: controller.signal })
+    if (requestId !== videosRequestId) return
     const items = data.items || []
     videos.items = reset ? items : videos.items.concat(items)
     videos.page = nextPage
     videos.lastAid = data.lastAid || 0
     videos.hasMore = Boolean(data.hasMore) && items.length > 0
   } catch (err) {
-    if (!isAborted(err)) videos.error = err.message || '投稿加载失败'
+    if (requestId === videosRequestId && !isAborted(err)) videos.error = err.message || '投稿加载失败'
   } finally {
-    videos.loading = false
+    if (requestId === videosRequestId) {
+      videos.loading = false
+      videosRequestController = null
+    }
   }
 }
 
-async function loadPlaylists() {
-  if (playlistsLoaded.value) return
-  playlistsLoaded.value = true
+async function loadPlaylists(force = false) {
+  if (!force && (playlistsLoaded.value || playlistsLoading.value)) return
+  if (playlistsRequestController) playlistsRequestController.abort()
+  const requestId = ++playlistsRequestId
+  const requestMid = mid.value
+  const controller = new AbortController()
+  playlistsRequestController = controller
+  playlistsLoading.value = true
+  playlistsError.value = ''
   try {
-    const data = await api.userPlaylists(mid.value)
+    const data = await api.userPlaylists(requestMid, { signal: controller.signal })
+    if (requestId !== playlistsRequestId) return
     playlists.value = data.items || []
-  } catch {
-    playlists.value = []
+    playlistsLoaded.value = true
+  } catch (err) {
+    if (requestId === playlistsRequestId && !isAborted(err)) {
+      playlistsError.value = err.message || '合集加载失败'
+    }
+  } finally {
+    if (requestId === playlistsRequestId) {
+      playlistsLoading.value = false
+      playlistsRequestController = null
+    }
   }
 }
 
 function switchOrder(value) {
   if (order.value === value) return
   order.value = value
-  videos.items = []
-  videos.page = 0
-  videos.hasMore = true
-  videos.lastAid = 0
   loadVideos(true)
 }
 
@@ -99,13 +142,23 @@ onMounted(() => {
   loadVideos(true)
 })
 watch(mid, () => {
-  videos.items = []
-  videos.page = 0
-  videos.hasMore = true
+  if (playlistsRequestController) playlistsRequestController.abort()
+  playlistsRequestId += 1
+  playlistsLoading.value = false
+  playlistsError.value = ''
   playlistsLoaded.value = false
   playlists.value = []
   loadUser()
   loadVideos(true)
+  if (tab.value === 'playlists') loadPlaylists()
+})
+onBeforeUnmount(() => {
+  userRequestId += 1
+  videosRequestId += 1
+  playlistsRequestId += 1
+  if (userRequestController) userRequestController.abort()
+  if (videosRequestController) videosRequestController.abort()
+  if (playlistsRequestController) playlistsRequestController.abort()
 })
 </script>
 
@@ -172,7 +225,9 @@ watch(mid, () => {
       </template>
 
       <template v-else>
-        <PlaylistGrid v-if="playlists.length" :items="playlists" :mid="mid" />
+        <ErrorCard v-if="playlistsError" title="合集加载失败" :message="playlistsError" @retry="loadPlaylists(true)" />
+        <EmptyState v-else-if="playlistsLoading" icon="playlist" title="正在加载合集…" />
+        <PlaylistGrid v-else-if="playlists.length" :items="playlists" :mid="mid" />
         <EmptyState v-else icon="playlist" title="没有合集或系列" description="UP 主还没有创建合集。" />
       </template>
     </template>

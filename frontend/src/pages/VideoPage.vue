@@ -1,6 +1,6 @@
 <script setup>
 
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import AsrPanel from '../components/AsrPanel.vue'
@@ -13,6 +13,8 @@ import UserAvatar from '../components/UserAvatar.vue'
 import { api, isAborted } from '../api'
 import {
   KIND_LABELS,
+  MAX_QUEUE,
+  appendToQueue,
   clearQueue,
   moveDown,
   moveUp,
@@ -41,6 +43,8 @@ const danmakuLoading = ref(false)
 const playerRef = ref(null)
 const asrJobId = ref('')
 const descExpanded = ref(false)
+let upNextRequestId = 0
+let upNextRequestController = null
 
 const bvid = computed(() => String(route.params.bvid || ''))
 const pageNo = computed(() => Math.max(1, Number(route.query.p) || 1))
@@ -104,23 +108,48 @@ function clearQueued() {
 async function loadUpNext() {
   const info = detail.value
   if (!info) return
+  if (upNextRequestController) upNextRequestController.abort()
+  const requestId = ++upNextRequestId
+  const requestBvid = info.bvid
   const season = info.season
   if (season && season.id) {
     try {
-      const playlist = await api.playlist('season', season.id, {
-        mid: season.mid || (info.owner && info.owner.mid) || 0
-      })
-      seedFromPlaylist({
-        kind: 'season',
-        id: season.id,
-        mid: playlist.mid || season.mid,
-        title: playlist.title || season.title,
-        items: playlist.items || [],
-        bvid: info.bvid
-      })
+      const requestMid = season.mid || (info.owner && info.owner.mid) || 0
+      const controller = new AbortController()
+      upNextRequestController = controller
+      let page = 1
+      let firstPage = true
+      let playlist = null
+      while (page <= 100 && requestId === upNextRequestId) {
+        playlist = await api.playlist(
+          'season',
+          season.id,
+          { mid: requestMid, page },
+          { signal: controller.signal }
+        )
+        if (requestId !== upNextRequestId) return
+        const items = playlist.items || []
+        if (firstPage) {
+          seedFromPlaylist({
+            kind: 'season',
+            id: season.id,
+            mid: playlist.mid || requestMid,
+            title: playlist.title || season.title,
+            items,
+            bvid: requestBvid
+          })
+          firstPage = false
+        } else {
+          appendToQueue(items)
+        }
+        if (!playlist.hasMore || !items.length || upNext.queue.length >= MAX_QUEUE) break
+        page += 1
+      }
       return
     } catch (err) {
       if (!isAborted(err)) console.warn('[BiliDock] 合集队列加载失败', err)
+    } finally {
+      if (requestId === upNextRequestId) upNextRequestController = null
     }
   }
   setCurrent(info.bvid)
@@ -232,6 +261,10 @@ function startAsr() {
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  upNextRequestId += 1
+  if (upNextRequestController) upNextRequestController.abort()
+})
 watch(() => [route.params.bvid, route.query.p, route.query.tab], (next, prev) => {
   if (prev && next[0] !== prev[0]) {
     detail.value = null

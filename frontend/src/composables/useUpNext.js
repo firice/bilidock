@@ -5,7 +5,7 @@ import { getNextQueueItem } from '../utils/playback.js'
 
 export const UPNEXT_STORAGE_KEY = 'bilidock.upnext'
 const STORAGE_VERSION = 1
-const MAX_QUEUE = 200
+export const MAX_QUEUE = 200
 
 export const upNext = reactive({
   queue: [],

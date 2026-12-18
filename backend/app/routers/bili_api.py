@@ -681,7 +681,7 @@ async def user_profile(request: Request, mid: int):
 async def user_videos(
     request: Request,
     mid: int,
-    page: int = Query(1, ge=1, le=200),
+    page: int = Query(1, ge=1, le=10000),
     order: str = "pubdate",
     lastAid: int = 0,
 ):
@@ -705,7 +705,7 @@ async def playlist_detail(
     kind: str,
     pid: str,
     mid: int = 0,
-    page: int = Query(1, ge=1, le=200),
+    page: int = Query(1, ge=1, le=10000),
 ):
     client = _bili(request)
     try:

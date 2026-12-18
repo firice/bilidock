@@ -149,7 +149,7 @@ async def search(
     return {
         "items": items,
         "page": page,
-        "hasMore": page < num_pages if num_pages else len(items) >= 20,
+        "hasMore": page < num_pages if num_pages else len(results) >= params["page_size"],
         "total": num_results,
         "numPages": num_pages,
     }
