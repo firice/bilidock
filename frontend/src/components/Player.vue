@@ -895,11 +895,11 @@ onMounted(async () => {
 
 watch(speedMenu, (open) => {
   if (open) {
-    window.addEventListener('pointerdown', closeSpeedMenu, true)
+    window.addEventListener('pointerdown', closeSpeedMenu)
     window.addEventListener('scroll', closeSpeedMenu, true)
     window.addEventListener('resize', placeSpeedMenu)
   } else {
-    window.removeEventListener('pointerdown', closeSpeedMenu, true)
+    window.removeEventListener('pointerdown', closeSpeedMenu)
     window.removeEventListener('scroll', closeSpeedMenu, true)
     window.removeEventListener('resize', placeSpeedMenu)
   }
