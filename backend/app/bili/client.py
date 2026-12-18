@@ -203,7 +203,7 @@ def _make_lsid() -> str:
 def parse_int(value: Any, default: int = 0) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return default
 
 

@@ -464,7 +464,7 @@ async def video_silence(
             payload = json.loads(cache.read_text(encoding="utf-8"))
             if payload.get("segments") is not None:
                 return {**payload, "cached": True}
-        except (ValueError, OSError):
+        except ValueError, OSError:
             pass
     try:
         payload = await media_rules.analyse_silence(

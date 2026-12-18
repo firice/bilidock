@@ -56,7 +56,7 @@ def _make_item(p: str, text: str) -> dict[str, Any] | None:
         color = int(parts[3])
         size = int(parts[2])
         t = float(parts[0])
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         return None
     if mode not in (1, 2, 3, 4, 5, 6):
         return None

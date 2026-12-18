@@ -69,7 +69,7 @@ def build_qualities(dash: dict[str, Any], support_formats: list[dict[str, Any]] 
     for item in support_formats or []:
         try:
             qn = int(item.get("quality") or 0)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         label = str(item.get("new_description") or item.get("display_desc") or "").strip()
         if qn and label:
@@ -78,7 +78,7 @@ def build_qualities(dash: dict[str, Any], support_formats: list[dict[str, Any]] 
     for track in (dash or {}).get("video") or []:
         try:
             qn = int(track.get("id") or 0)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if qn <= 0:
             continue
@@ -380,13 +380,13 @@ class CastService:
                 pass
             try:
                 proc.wait(timeout=5)
-            except (subprocess.TimeoutExpired, OSError, ValueError):
+            except subprocess.TimeoutExpired, OSError, ValueError:
                 pass
         stderr = getattr(proc, "stderr", None) if proc else None
         if stderr is not None:
             try:
                 stderr.close()
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 pass
         workdir = session.get("dir")
         if workdir:
@@ -412,7 +412,7 @@ class CastService:
                     stderr = b""
                     try:
                         stderr = session["proc"].stderr.read() if session["proc"].stderr else b""
-                    except (OSError, ValueError):
+                    except OSError, ValueError:
                         stderr = b""
                     raise CastError("封装失败：" + (stderr.decode("utf-8", "replace")[:200] or "ffmpeg 退出"))
                 raise CastError("封装失败：没有生成第一个分片")

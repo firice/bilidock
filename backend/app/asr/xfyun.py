@@ -224,7 +224,7 @@ class XfyunTranscriber(BaseTranscriber):
         for raw in payloads:
             try:
                 data = json.loads(raw if isinstance(raw, str) else raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+            except ValueError, UnicodeDecodeError:
                 continue
             if data.get("code") not in (0, None):
                 raise TranscribeError(f"讯飞返回错误 {data.get('code')}：{data.get('message') or '识别失败'}")

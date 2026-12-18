@@ -110,7 +110,7 @@ def pb_user(pb_b64: str) -> tuple[int, str]:
         import base64
 
         raw = base64.b64decode(pb_b64)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return 0, ""
     uid = 0
     uname = ""
@@ -146,7 +146,7 @@ def simplify_message(obj: dict[str, Any]) -> dict[str, Any] | None:
         color = 16777215
         try:
             color = int(info[0][3])
-        except (IndexError, TypeError, ValueError):
+        except IndexError, TypeError, ValueError:
             pass
         return {"type": "danmaku", "text": text, "user": _user_of(obj), "color": color, "time": now_ms}
     if cmd == "SUPER_CHAT_MESSAGE":
@@ -247,7 +247,7 @@ async def live_danmaku(ws: WebSocket, room_id: int):
                             continue
                         try:
                             obj = json.loads(line)
-                        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                        except json.JSONDecodeError, UnicodeDecodeError, ValueError:
                             continue
                         if not isinstance(obj, dict):
                             continue
@@ -272,7 +272,7 @@ async def live_danmaku(ws: WebSocket, room_id: int):
                     await ws.send_json({"type": "connected", "message": "弹幕已连接"})
                 elif op == OP_HEARTBEAT_REPLY:
                     pass
-    except (WebSocketDisconnect, RuntimeError):
+    except WebSocketDisconnect, RuntimeError:
         pass
     except Exception as exc:
         with contextlib.suppress(Exception):

@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-PYTHON ?= python3.12
+PYTHON ?= python3.15
 IMAGE ?= bilidock:local
 OWNER ?= OWNER
 PNPM ?= pnpm

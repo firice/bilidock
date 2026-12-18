@@ -19,7 +19,7 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 
 LABEL org.opencontainers.image.title="BiliDock" \
       org.opencontainers.image.description="Self-hosted Bilibili web client with speech-to-text" \

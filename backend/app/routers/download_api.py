@@ -226,7 +226,7 @@ async def get_file(request: Request, job_id: str):
     try:
         resolved = path.resolve()
         resolved.relative_to(download_dir)
-    except (ValueError, OSError):
+    except ValueError, OSError:
         raise HTTPException(status_code=400, detail={"code": "bad_path", "message": "文件路径无效"}) from None
     if not resolved.exists():
         raise HTTPException(status_code=404, detail={"code": "missing", "message": "文件已被删除"})
@@ -252,7 +252,7 @@ async def delete_job(request: Request, job_id: str):
         download_dir = Path(request.app.state.settings.download_dir).resolve()
         if path.resolve().is_relative_to(download_dir):
             path.unlink(missing_ok=True)
-    except (ValueError, OSError):
+    except ValueError, OSError:
         pass
     store.delete_job(job_id)
     return {"ok": True}

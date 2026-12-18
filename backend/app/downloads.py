@@ -403,7 +403,7 @@ class Downloads:
                 pass
             try:
                 proc.wait(timeout=5)
-            except (TimeoutExpired, OSError, ValueError, AttributeError):
+            except TimeoutExpired, OSError, ValueError, AttributeError:
                 pass
             stderr = getattr(proc, "stderr", None)
             if stderr is not None:
@@ -411,7 +411,7 @@ class Downloads:
                     close = getattr(stderr, "close", None)
                     if close is not None:
                         close()
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     pass
         raw = str(session.get("dir") or "")
         if not raw:
@@ -460,7 +460,7 @@ class Downloads:
             return ""
         try:
             data = stderr.read() or b""
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return ""
         if isinstance(data, bytes):
             return data.decode("utf-8", "replace")[-400:]

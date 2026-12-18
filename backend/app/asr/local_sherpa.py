@@ -59,7 +59,7 @@ class SherpaTranscriber(BaseTranscriber):
         if importlib.util.find_spec("sherpa_onnx") is None:
             return (
                 False,
-                "未安装 sherpa-onnx（Docker 镜像已内置；裸机请 pip install sherpa-onnx，需 Python 3.8–3.13）",
+                "未安装 sherpa-onnx（Docker 镜像已内置；裸机请 pip install sherpa-onnx，需 Python 3.15+）",
             )
         if self._model_path(self.model_name) is None:
             return False, f"模型未下载：{self.model_name}（设置页点下载或调用 /api/asr/models/download）"
@@ -144,7 +144,7 @@ def _has_ffmpeg(settings: Any) -> bool:
 def _num_threads(settings: Any) -> int:
     try:
         workers = int(getattr(settings, "asr_workers", 1) or 1)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         workers = 1
     return max(2, min(4, workers))
 
@@ -160,7 +160,7 @@ def _decoding_method(options: TranscribeOptions, model_id: str = "") -> str:
         return "greedy_search"
     try:
         beam = int(getattr(options, "beam_size", 2) or 2)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         beam = 2
     return "modified_beam_search" if beam > 1 else "greedy_search"
 
@@ -222,7 +222,7 @@ def _filter_kwargs(factory: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
 
     try:
         params = inspect.signature(factory).parameters
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return kwargs
     if any(param.kind is param.VAR_KEYWORD for param in params.values()):
         return kwargs

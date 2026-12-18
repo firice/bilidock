@@ -2,7 +2,7 @@
 name = "bilidock"
 version = "1.0.0"
 description = "Self-hosted Bilibili web client with speech-to-text"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 license = { text = "GPL-3.0-or-later" }
 readme = "README.md"
 
@@ -15,8 +15,8 @@ addopts = "-ra"
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
-extend-exclude = ["data", "frontend", ".venv", ".venv312", ".artifacts"]
+target-version = "py315"
+extend-exclude = ["data", "frontend", ".venv", ".artifacts"]
 src = ["backend"]
 
 [tool.ruff.lint]

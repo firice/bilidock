@@ -36,7 +36,7 @@ async def _probe_one(client: httpx.AsyncClient, url: str) -> int:
     async with _SEMAPHORE.get():
         try:
             resp = await client.get(url, headers={"Range": "bytes=0-1"})
-        except (httpx.HTTPError, BiliError):
+        except httpx.HTTPError, BiliError:
             return 0
         if resp.status_code not in (200, 206):
             return 0
@@ -83,7 +83,7 @@ async def probe(urls: list[str], *, timeout: float = 8.0) -> dict[str, int]:
             results = await asyncio.gather(
                 *(_probe_one(client, url) for url in wanted.values()), return_exceptions=True
             )
-    except (httpx.HTTPError, BiliError):
+    except httpx.HTTPError, BiliError:
         return out
     for key, size in zip(wanted, results, strict=False):
         if isinstance(size, int) and size > 0:

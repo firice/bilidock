@@ -597,7 +597,7 @@ async def summarize(
             continue
         try:
             time_value = float(chapter.get("time") or 0)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             time_value = 0.0
         title = str(chapter.get("title") or "").strip()
         if title:

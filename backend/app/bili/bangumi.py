@@ -103,7 +103,7 @@ def _clock(ts: int) -> str:
         return ""
     try:
         return time.strftime("%m-%d %H:%M", time.localtime(ts))
-    except (OverflowError, OSError, ValueError):
+    except OverflowError, OSError, ValueError:
         return ""
 
 

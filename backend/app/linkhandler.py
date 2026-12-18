@@ -18,7 +18,7 @@ MEDIALIST_RE = re.compile(r"/medialist/(?:play|detail)/(\d+)?")
 def _page(url: str) -> int:
     try:
         return max(1, int((parse_qs(urlparse(url).query).get("p") or ["1"])[0]))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return 1
 
 

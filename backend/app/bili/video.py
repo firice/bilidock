@@ -117,7 +117,7 @@ def _range_tuple(segment: dict[str, Any] | None) -> tuple[int, int]:
         try:
             a, b = text.split("-")[:2]
             return int(a), int(b)
-        except (ValueError, AttributeError):
+        except ValueError, AttributeError:
             return 0, 0
 
     return split(init), split(index)
@@ -161,11 +161,11 @@ def _fps(value: Any) -> int:
         try:
             a, b = text.split("/")[:2]
             return round(float(a) / float(b))
-        except (ValueError, ZeroDivisionError):
+        except ValueError, ZeroDivisionError:
             return 0
     try:
         return round(float(text))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 
@@ -184,7 +184,7 @@ def page_from_url(url: str) -> int:
     try:
         query = parse_qs(urlparse(url).query)
         return max(1, int((query.get("p") or ["1"])[0]))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return 1
 
 
@@ -443,7 +443,7 @@ def expires_hint(raw_url: str) -> str:
     try:
         query = parse_qs(urlparse(raw_url or "").query)
         deadline = parse_int((query.get("deadline") or ["0"])[0])
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return ""
     if deadline <= 0:
         return ""
@@ -901,7 +901,7 @@ async def get_sponsor_segments(
                     continue
                 try:
                     start, end = float(segment[0]), float(segment[1])
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     continue
                 if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
                     continue

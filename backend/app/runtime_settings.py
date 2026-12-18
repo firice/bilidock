@@ -132,7 +132,7 @@ def _number(value: Any) -> float:
         return 0.0
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0.0
     return number if number > 0 else 0.0
 

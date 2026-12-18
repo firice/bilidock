@@ -116,7 +116,7 @@ def _query_plain_dns(host: str, server: str, timeout: float = _DNS_TIMEOUT) -> l
         sock.sendto(_build_query(host), (server, 53))
         payload, _addr = sock.recvfrom(2048)
         return _parse_a_records(payload)
-    except (TimeoutError, OSError):
+    except TimeoutError, OSError:
         return []
     finally:
         sock.close()
@@ -144,7 +144,7 @@ def _query_dot(host: str, server: str, sni: str, timeout: float = _DNS_TIMEOUT) 
                 chunks.append(chunk)
                 remaining -= len(chunk)
             return _parse_a_records(b"".join(chunks))
-    except (TimeoutError, OSError, ssl.SSLError):
+    except TimeoutError, OSError, ssl.SSLError:
         return []
 
 
@@ -192,7 +192,7 @@ def _collect(host: str, timeout: float) -> list[str]:
         for job in jobs:
             try:
                 found.extend(job.result(timeout=timeout + 2))
-            except (FutureTimeout, OSError, Exception):
+            except FutureTimeout, OSError, Exception:
                 continue
     ordered: list[str] = []
     for ip in found:
@@ -224,7 +224,7 @@ def verify_ip(ip: str, sni: str, *, timeout: float = _TLS_TIMEOUT) -> tuple[bool
         ):
             tls.getpeercert()
             return True, time.monotonic() - started
-    except (OSError, ssl.SSLError, ValueError):
+    except OSError, ssl.SSLError, ValueError:
         return False, time.monotonic() - started
 
 

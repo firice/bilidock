@@ -165,7 +165,7 @@ def _segment_paths(dest: Path, count: int) -> list[Path]:
 def _as_int(value: Any) -> int:
     try:
         return int(str(value))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 
@@ -499,12 +499,12 @@ def cleanup_parts(dest: Path) -> None:
 def env_threads() -> int:
     try:
         return max(1, min(8, int(os.environ.get("BILIDOCK_MODEL_THREADS", "4") or "4")))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 4
 
 
 def env_lanes() -> int:
     try:
         return max(1, min(6, int(os.environ.get("BILIDOCK_MODEL_LANES", "3") or "3")))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 3

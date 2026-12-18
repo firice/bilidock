@@ -70,7 +70,7 @@ def _pictures(content: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(value, str):
             try:
                 value = json.loads(value)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 value = []
         if isinstance(value, dict):
             value = [value]
