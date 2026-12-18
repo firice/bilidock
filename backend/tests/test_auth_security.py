@@ -59,6 +59,17 @@ async def test_bootstrap_does_not_reflect_supplied_csrf_cookie(api, settings):
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_keeps_existing_session(api, settings):
+    settings.auth_disabled = False
+    first = await api.get("/api/auth/bootstrap")
+    first_session = api.cookies.get("bilidock_session")
+    second = await api.get("/api/auth/bootstrap")
+    assert first.status_code == second.status_code == 200
+    assert api.cookies.get("bilidock_session") == first_session
+    assert second.json()["csrfToken"] == first.json()["csrfToken"]
+
+
+@pytest.mark.asyncio
 async def test_signed_media_and_cast_urls_do_not_require_browser_session(api, app, settings):
     settings.auth_disabled = False
     settings.app_token = "unit-app-token"

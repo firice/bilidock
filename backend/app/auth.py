@@ -228,6 +228,10 @@ class AuthManager:
             path="/",
         )
 
+    def has_csrf_cookie(self, request: Request, session: Session) -> bool:
+        candidate = request.cookies.get(CSRF_COOKIE, "")
+        return bool(candidate) and hmac.compare_digest(candidate, session.csrf_token)
+
     def clear_session_cookies(self, response: Response, settings: Any) -> None:
         secure = bool(getattr(settings, "auth_cookie_secure", False))
         response.delete_cookie(SESSION_COOKIE, secure=secure, samesite="lax", path="/")

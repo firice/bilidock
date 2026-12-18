@@ -199,7 +199,10 @@ def create_app() -> FastAPI:
     @app.get("/api/auth/bootstrap", include_in_schema=False)
     async def auth_bootstrap(request: Request):
         current_settings = auth.settings(request)
-        session_cookie, session = auth.new_session(current_settings)
+        session = auth.session(request, current_settings)
+        session_cookie: str | None = None
+        if session is None or not auth.has_csrf_cookie(request, session):
+            session_cookie, session = auth.new_session(current_settings)
         response = UTF8JSONResponse(
             {
                 "authDisabled": auth.disabled(current_settings),
@@ -207,7 +210,8 @@ def create_app() -> FastAPI:
                 "csrfToken": session.csrf_token,
             }
         )
-        auth.set_session_cookies(response, current_settings, session_cookie, session)
+        if session_cookie is not None:
+            auth.set_session_cookies(response, current_settings, session_cookie, session)
         response.headers["cache-control"] = "no-store"
         return response
 
