@@ -233,30 +233,6 @@ class AuthManager:
         response.delete_cookie(SESSION_COOKIE, secure=secure, samesite="lax", path="/")
         response.delete_cookie(CSRF_COOKIE, secure=secure, samesite="lax", path="/")
 
-    def bootstrap_csrf_token(self, request: Request) -> str:
-        return request.cookies.get(CSRF_COOKIE) or secrets.token_urlsafe(32)
-
-    def set_bootstrap_csrf_cookie(
-        self,
-        response: Response,
-        request: Request,
-        settings: Any,
-        token: str | None = None,
-    ) -> str:
-        current = request.cookies.get(CSRF_COOKIE)
-        token = token or current or secrets.token_urlsafe(32)
-        if not current or current != token:
-            response.set_cookie(
-                CSRF_COOKIE,
-                token,
-                max_age=max(1, int(getattr(settings, "auth_session_ttl", 86400) or 86400)),
-                httponly=False,
-                secure=bool(getattr(settings, "auth_cookie_secure", False)),
-                samesite="lax",
-                path="/",
-            )
-        return token
-
 
 def is_api_path(path: str) -> bool:
     return path == "/api" or path.startswith("/api/")

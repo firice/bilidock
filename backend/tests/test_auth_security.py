@@ -40,6 +40,25 @@ async def test_factory_reset_requires_session_and_csrf(api, app, settings):
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_does_not_reflect_supplied_csrf_cookie(api, settings):
+    settings.auth_disabled = False
+    settings.app_token = "unit-app-token"
+    attacker_token = "attacker; Path=/evil"
+
+    response = await api.get(
+        "/api/auth/bootstrap",
+        headers={"Cookie": f"bilidock_csrf={attacker_token}"},
+    )
+
+    assert response.status_code == 200
+    csrf_token = response.json()["csrfToken"]
+    cookies = ";".join(response.headers.get_list("set-cookie"))
+    assert csrf_token != attacker_token
+    assert "attacker" not in cookies
+    assert csrf_token in cookies
+
+
+@pytest.mark.asyncio
 async def test_signed_media_and_cast_urls_do_not_require_browser_session(api, app, settings):
     settings.auth_disabled = False
     settings.app_token = "unit-app-token"
