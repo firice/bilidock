@@ -11,7 +11,7 @@ from ..bili import video as video_service
 from ..bili.client import BiliClient
 from ..config import Settings
 from ..jobs import JobContext, JobManager, error_summary
-from ..media_token import ALLOWED_MEDIA_HOSTS, is_allowed
+from ..media_token import ALLOWED_MEDIA_HOSTS, BILIBILI_AUDIO_HOSTS, is_allowed
 from ..store import Store
 from ..url_security import UnsafeUrl, validate_remote_url_sync
 from . import engine as asr_engine
@@ -152,6 +152,8 @@ class AsrManager:
 
         ctx.update(stage="准备音频", progress=0.03)
         src, headers, uploaded = self._audio_input(ctx, payload)
+        source = payload.get("source") or "bilibili"
+        allowed_audio_hosts = BILIBILI_AUDIO_HOSTS if source == "bilibili" else ALLOWED_MEDIA_HOSTS
         ctx.check()
         audio_path = Path(settings.tmp_dir) / f"asr-{ctx.job_id}.mp3"
         try:
@@ -161,6 +163,7 @@ class AsrManager:
                 audio_path,
                 ffmpeg_bin=settings.ffmpeg_bin,
                 headers=headers,
+                allowed_hosts=allowed_audio_hosts,
             )
             if not audio_path.exists() or audio_path.stat().st_size < 1024:
                 raise RuntimeError("音频提取失败：输出文件为空")

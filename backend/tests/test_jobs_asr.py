@@ -305,6 +305,75 @@ class TestAsrHelpers:
         finally:
             path.unlink(missing_ok=True)
 
+    def test_safe_download_allows_bilibili_audio_redirect_to_yirujs(self, monkeypatch):
+        hosts = ("upos-sz-mirrorhw.bilivideo.com", "zz12.yirujs.com")
+        start = f"https://{hosts[0]}/audio.m4a"
+        target = f"https://{hosts[1]}/audio.m4a"
+        responses = {
+            start: (302, {"location": target}, b""),
+            target: (206, {"content-length": "1"}, b"a"),
+        }
+        requests = []
+
+        class FakeResponse:
+            def __init__(self, status, headers, body):
+                self.status_code = status
+                self.headers = headers
+                self.body = body
+
+            def iter_bytes(self, _chunk_size):
+                yield self.body
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, request, stream=False):
+                url = str(request.url)
+                requests.append(url)
+                status, headers, body = responses[url]
+                return FakeResponse(status, headers, body)
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        path = safe_download_to_temp(start, allowed_hosts=("bilivideo.com", "yirujs.com"))
+        try:
+            assert path.read_bytes() == b"a"
+            assert requests == [start, target]
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_safe_download_rejects_yirujs_for_generic_media_sources(self, monkeypatch):
+        start = "https://upos-sz-mirrorhw.bilivideo.com/audio.m4a"
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+
+        class FakeResponse:
+            status_code = 302
+            headers = {"location": "https://zz12.yirujs.com/audio.m4a"}
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        with pytest.raises(ValueError, match="允许列表"):
+            safe_download_to_temp(start, allowed_hosts=("bilivideo.com",))
+
     def test_safe_download_rejects_oversized_response_and_cleans_temp(self, monkeypatch):
         closed: list[bool] = []
 

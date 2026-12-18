@@ -442,6 +442,7 @@ def extract_audio(
     ffmpeg_bin: str = "ffmpeg",
     headers: dict[str, str] | None = None,
     timeout: int = 900,
+    allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
 ) -> Path:
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 1024:
@@ -453,7 +454,7 @@ def extract_audio(
     downloaded: Path | None = None
     if urlsplit(source).scheme.lower() in {"http", "https"}:
         try:
-            downloaded = safe_download_to_temp(source, headers=headers, timeout=timeout)
+            downloaded = safe_download_to_temp(source, headers=headers, timeout=timeout, allowed_hosts=allowed_hosts)
         except UnsafeUrl as exc:
             raise AudioExtractionError(str(exc)) from exc
         source = str(downloaded)

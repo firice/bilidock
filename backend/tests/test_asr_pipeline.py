@@ -8,6 +8,7 @@ from app.asr.formats import Segment, Transcript
 from app.asr.manager import AsrManager
 from app.config import Settings
 from app.jobs import JobManager
+from app.media_token import BILIBILI_AUDIO_HOSTS
 from app.store import Store
 
 
@@ -95,6 +96,51 @@ def test_asr_pipeline_upload(monkeypatch, tmp_path):
     assert "这是测试字幕" in body
     assert result["subtitleUrls"]["vtt"].startswith("/api/asr/jobs/")
     assert not source.exists()
+
+
+def test_bilibili_asr_passes_partner_cdn_hosts_to_audio_download(monkeypatch, tmp_path):
+    settings = Settings(data_dir=tmp_path, asr_provider="local", asr_model="tiny", asr_workers=1)
+    settings.ensure_dirs()
+    store = Store(settings.database_path)
+    jobs = JobManager(store, max_workers=1)
+    manager = AsrManager(settings, None, store, jobs)
+    extract_kwargs = {}
+
+    async def fake_playurl(_manager, _bvid, _cid, _payload):
+        return {
+            "dash": True,
+            "audios": [
+                {"rawUrl": "https://upos-sz-mirrorhw.bilivideo.com/audio.m4a", "bandwidth": 128000, "label": "128K"}
+            ],
+        }
+
+    def fake_extract(_src, dest, **kwargs):
+        extract_kwargs.update(kwargs)
+        Path(dest).write_bytes(b"a" * 4096)
+        return Path(dest)
+
+    monkeypatch.setattr(AsrManager, "_fetch_playurl", fake_playurl)
+    monkeypatch.setattr(asr_engine, "create_transcriber", lambda _settings: FakeTranscriber())
+    monkeypatch.setattr(asr_engine, "extract_audio", fake_extract)
+    monkeypatch.setattr(asr_engine, "probe_duration", lambda *_args, **_kwargs: 6.0)
+
+    try:
+        job = manager.start(
+            {
+                "source": "bilibili",
+                "bvid": "BV1test",
+                "cid": 123,
+                "title": "partner CDN test",
+                "language": "zh",
+                "skipSponsor": False,
+            }
+        )
+        done = _wait(store, job["id"])
+        assert done["status"] == "done", done
+        assert extract_kwargs["allowed_hosts"] == BILIBILI_AUDIO_HOSTS
+        assert "yirujs.com" in extract_kwargs["allowed_hosts"]
+    finally:
+        jobs.shutdown()
 
 
 def test_asr_pipeline_unavailable(monkeypatch, tmp_path):
