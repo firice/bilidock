@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from types import SimpleNamespace
 
 from app.asr import llm, translate_providers
@@ -137,13 +138,20 @@ async def test_summary_fallback_does_not_reuse_translation_model(monkeypatch):
     assert used == ["Index-Translate-2B"]
 
 
-async def test_summary_uses_dedicated_chat_model_when_translation_key_is_used(monkeypatch):
+async def test_summary_uses_main_openai_config_when_translation_key_is_present(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     settings = _settings(
         translate_provider="openai",
         translate_api_base="https://translate.example.com/v1",
         translate_api_key="translate-key",
         translate_model="translation-model",
         openai_chat_model="summary-model",
+        openai_api_key="summary-key",
+        openai_base_url="https://summary.example.com/v1",
     )
     calls = {}
 
@@ -175,8 +183,8 @@ async def test_summary_uses_dedicated_chat_model_when_translation_key_is_used(mo
     )
 
     assert response == "ok"
-    assert calls["url"] == "https://translate.example.com/v1/chat/completions"
-    assert calls["headers"]["Authorization"] == "Bearer translate-key"
+    assert calls["url"] == "https://summary.example.com/v1/chat/completions"
+    assert calls["headers"]["Authorization"] == "Bearer summary-key"
     assert calls["payload"]["model"] == "summary-model"
     assert calls["payload"]["model"] != settings.translate_model
     assert used == ["summary-model"]
@@ -217,7 +225,7 @@ async def test_translation_uses_dedicated_openai_config_when_summary_key_exists(
     assert calls["use_translation_config"] is True
 
 
-async def test_translation_openai_config_falls_back_to_main_key_when_dedicated_key_blank(monkeypatch):
+async def test_translation_openai_config_does_not_fall_back_to_main_key(monkeypatch):
     settings = _settings(
         translate_provider="openai",
         openai_api_key="summary-key",
@@ -253,9 +261,8 @@ async def test_translation_openai_config_falls_back_to_main_key_when_dedicated_k
         "zh",
     )
 
-    assert translated[0].text == "译文"
-    assert calls["url"] == "https://summary.example.com/v1/chat/completions"
-    assert calls["headers"]["Authorization"] == "Bearer summary-key"
+    assert translated[0].text == "source"
+    assert calls == {}
 
 
 async def test_summary_reports_selected_model_when_request_fails(monkeypatch):
@@ -419,6 +426,11 @@ async def test_openai_translate_models_endpoint_uses_translation_model(api, monk
 
 async def test_list_openai_models_uses_normalized_url_and_bearer(monkeypatch):
     calls = {}
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
 
     class Response:
         status_code = 200
@@ -450,6 +462,11 @@ async def test_list_openai_models_uses_normalized_url_and_bearer(monkeypatch):
 
 async def test_openai_model_cache_is_scoped_to_api_key(monkeypatch):
     calls = []
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
 
     class Response:
         status_code = 200

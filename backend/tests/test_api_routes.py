@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import socket
+
 import httpx
 import pytest
 
@@ -232,9 +234,14 @@ async def test_unknown_api_path_returns_json_error(api: httpx.AsyncClient):
     assert response.json()["error"]["code"] == "not_found"
 
 
-async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, settings):
+async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, settings, monkeypatch):
     url = "https://cn-xxx.bilivideo.com/video.m4s"
     from app.media_token import proxied
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
 
     signed = proxied(url, settings.secret_key)
     path, _, query = signed.partition("?")
@@ -246,11 +253,16 @@ async def test_media_proxy_rejects_bad_signature(api: httpx.AsyncClient, setting
 
 async def test_hls_proxy_returns_502_when_upstream_connect_fails(api: httpx.AsyncClient, app, settings, monkeypatch):
     from app.media_token import proxied
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
 
     async def fail_open_media(*args, **kwargs):
         raise httpx.ConnectError("reset")
 
-    monkeypatch.setattr(app.state.bili, "open_media", fail_open_media, raising=False)
+    monkeypatch.setattr(app.state.bili, "open_media_pinned", fail_open_media, raising=False)
     response = await api.get(
         proxied("https://cn-xxx.bilivideo.com/video.m3u8", settings.secret_key, endpoint="/media/hls")
     )
@@ -268,8 +280,14 @@ async def test_media_proxy_rejects_foreign_host(api: httpx.AsyncClient, settings
     assert response.json()["error"]["code"] == "bad_host"
 
 
-async def test_image_proxy_rejects_foreign_host(api: httpx.AsyncClient):
-    token = image_proxied("https://evil.example.com/a.png")
+async def test_image_proxy_requires_signature(api: httpx.AsyncClient):
+    token = image_proxied("https://i0.hdslb.com/a.png", "unit-test-secret").split("&sig=", 1)[0]
+    response = await api.get(token)
+    assert response.status_code == 422
+
+
+async def test_image_proxy_rejects_foreign_host(api: httpx.AsyncClient, settings):
+    token = image_proxied("https://evil.example.com/a.png", settings.secret_key)
     response = await api.get(token)
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "bad_host"

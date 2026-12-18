@@ -36,13 +36,13 @@ DURATION_OPTIONS = [
 ]
 
 
-def _video(item: dict[str, Any]) -> dict[str, Any]:
+def _video(item: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     item = dict(item)
     item.setdefault("aid", item.get("id"))
-    return video_item_from_archive(item)
+    return video_item_from_archive(item, secret=secret)
 
 
-def _media(item: dict[str, Any]) -> dict[str, Any]:
+def _media(item: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     return {
         "type": "bangumi",
         "seasonId": parse_int(item.get("season_id")),
@@ -51,7 +51,7 @@ def _media(item: dict[str, Any]) -> dict[str, Any]:
         if isinstance(item.get("eps"), list) and item.get("eps")
         else 0,
         "title": strip_html(item.get("title")),
-        "cover": img(item.get("cover")),
+        "cover": img(item.get("cover"), secret),
         "score": float(item.get("score") or 0),
         "stat": {"view": parse_int(item.get("play")), "favorite": parse_int(item.get("favorites"))},
         "duration": 0,
@@ -65,7 +65,7 @@ def _media(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _live(item: dict[str, Any]) -> dict[str, Any]:
+def _live(item: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     return live_item(
         {
             "room_id": item.get("roomid"),
@@ -77,16 +77,17 @@ def _live(item: dict[str, Any]) -> dict[str, Any]:
             "area_name": item.get("area_v2_name") or item.get("area"),
             "live_status": 1,
             "tags": item.get("tag") or item.get("tags"),
-        }
+        },
+        secret=secret,
     )
 
 
-def _article(item: dict[str, Any]) -> dict[str, Any]:
+def _article(item: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     return {
         "type": "article",
         "id": parse_int(item.get("id")),
         "title": strip_html(item.get("title")),
-        "cover": img(item.get("cover") or (item.get("image_urls") or [""])[0]),
+        "cover": img(item.get("cover") or (item.get("image_urls") or [""])[0], secret),
         "desc": strip_html(item.get("desc")),
         "owner": {"mid": parse_int(item.get("mid")), "name": item.get("author") or "", "avatar": ""},
         "stat": {"view": parse_int(item.get("view")), "like": parse_int(item.get("like"))},
@@ -96,12 +97,12 @@ def _article(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _topic(item: dict[str, Any]) -> dict[str, Any]:
+def _topic(item: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     return {
         "type": "topic",
         "id": parse_int(item.get("id")),
         "title": strip_html(item.get("title")),
-        "cover": img(item.get("cover")),
+        "cover": img(item.get("cover"), secret),
         "desc": strip_html(item.get("description") or item.get("desc")),
         "owner": {"mid": 0, "name": "", "avatar": ""},
         "stat": {"view": parse_int(item.get("view")), "discuss": parse_int(item.get("discuss"))},
@@ -133,17 +134,17 @@ async def search(
     for item in results:
         item_type = item.get("type") or search_type
         if item_type == "video":
-            items.append(_video(item))
+            items.append(_video(item, secret=client.settings.secret_key))
         elif item_type in ("media_bangumi", "media_ft"):
-            items.append(_media(item))
+            items.append(_media(item, secret=client.settings.secret_key))
         elif item_type == "live_room":
-            items.append(_live(item))
+            items.append(_live(item, secret=client.settings.secret_key))
         elif item_type == "bili_user":
-            items.append(user_item(item))
+            items.append(user_item(item, secret=client.settings.secret_key))
         elif item_type == "article":
-            items.append(_article(item))
+            items.append(_article(item, secret=client.settings.secret_key))
         elif item_type == "topic":
-            items.append(_topic(item))
+            items.append(_topic(item, secret=client.settings.secret_key))
     num_pages = parse_int(data.get("numPages") or data.get("num_pages"))
     num_results = parse_int(data.get("numResults") or data.get("num_results"))
     return {

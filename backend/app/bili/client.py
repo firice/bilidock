@@ -15,12 +15,98 @@ from typing import Any
 import httpx
 
 from ..config import Settings
+from ..media_token import ALLOWED_MEDIA_HOSTS
 from ..store import Store
+from ..url_security import UnsafeUrl, resolve_public_host
 from .errors import LoginRequiredError, NotFoundError, RiskControlError, UpstreamError
 
 WWW_REFERER = "https://www.bilibili.com/"
 SPACE_REFERER = "https://space.bilibili.com/"
 LIVE_REFERER = "https://live.bilibili.com/"
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_EXTERNAL_BYTES = 32 * 1024 * 1024
+_MAX_EXTERNAL_REDIRECTS = 3
+
+
+def _canonical_host(host: str) -> str:
+    try:
+        return host.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return host.rstrip(".").lower()
+
+
+class _PinnedAsyncTransport(httpx.AsyncHTTPTransport):
+    """Connect to a previously verified IP while retaining HTTP host/SNI."""
+
+    def __init__(self, host: str, ip: str) -> None:
+        import httpcore
+
+        super().__init__(retries=0, trust_env=False)
+        expected = _canonical_host(host)
+
+        class _PinnedBackend(httpcore.AsyncNetworkBackend):
+            def __init__(self) -> None:
+                self._backend = httpcore.AnyIOBackend()
+
+            async def connect_tcp(self, target_host, port, timeout=None, local_address=None, socket_options=None):
+                destination = ip if _canonical_host(str(target_host)) == expected else target_host
+                return await self._backend.connect_tcp(destination, port, timeout, local_address, socket_options)
+
+            async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                return await self._backend.connect_unix_socket(path, timeout, socket_options)
+
+            async def sleep(self, seconds):
+                return await self._backend.sleep(seconds)
+
+        self._pool._network_backend = _PinnedBackend()
+
+
+def _pinned_client(parts, ip: str, timeout: float) -> httpx.AsyncClient:
+    timeout = max(0.1, min(float(timeout), 900.0))
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=min(15.0, timeout)),
+        follow_redirects=False,
+        trust_env=False,
+        cookies={},
+        transport=_PinnedAsyncTransport(parts.hostname or "", ip),
+    )
+
+
+class _OwnedResponse:
+    """Keep the per-request pinned client alive for a streaming response."""
+
+    def __init__(self, response: httpx.Response, client: httpx.AsyncClient) -> None:
+        self._response = response
+        self._client = client
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+    def aiter_raw(self, chunk_size: int | None = None):
+        return self._response.aiter_raw(chunk_size)
+
+    async def aread(self) -> bytes:
+        return await self._response.aread()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._response.aclose()
+        finally:
+            await _close_owned_client(self._client)
+
+
+async def _close_owned_client(client: Any) -> None:
+    close = getattr(client, "aclose", None)
+    if close is not None:
+        await close()
+        return
+    exit_context = getattr(client, "__aexit__", None)
+    if exit_context is not None:
+        await exit_context(None, None, None)
 
 WBI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 FINGERPRINT_URL = "https://api.bilibili.com/x/frontend/finger/spi"
@@ -235,14 +321,16 @@ class BiliClient:
             timeout=httpx.Timeout(settings.request_timeout),
             limits=limits,
             proxy=proxy,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"Accept-Language": "zh-CN,zh;q=0.9"},
         )
         self._media_http = httpx.AsyncClient(
             timeout=httpx.Timeout(60.0),
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
             proxy=proxy,
-            follow_redirects=True,
+            # Redirect targets are validated by the media proxy before the
+            # next request. Never let httpx follow an unvalidated location.
+            follow_redirects=False,
         )
 
     async def init(self) -> None:
@@ -514,12 +602,127 @@ class BiliClient:
         self._raise_for_code(body, what, allow_login_required=True)
         return body
 
-    async def fetch_bytes(self, url: str, *, referer: str | None = None, timeout: float | None = None) -> bytes:
-        resp = await self._http.get(
-            url, headers=self._headers(referer), timeout=timeout or self.settings.request_timeout
+    async def get_external_json(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        what: str = "外部请求",
+    ) -> dict[str, Any] | list[Any]:
+        """Fetch an operator-configured public endpoint without Bili cookies."""
+        try:
+            _status, _final_url, _headers, body = await self._fetch_external(
+                url,
+                params=params,
+                headers={"User-Agent": self._ua, "Accept": "application/json"},
+                allowed_hosts=None,
+                max_redirects=0,
+            )
+            return json.loads(body)
+        except UnsafeUrl:
+            raise
+        except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
+            raise UpstreamError(f"{what}请求失败") from exc
+
+    async def get_external_redirect(
+        self,
+        url: str,
+        *,
+        allowed_hosts: tuple[str, ...],
+        timeout: float | None = None,
+    ) -> tuple[int, str | None]:
+        status, _final_url, headers, _body = await self._fetch_external(
+            url,
+            headers={"User-Agent": self._ua, "Accept": "*/*"},
+            allowed_hosts=allowed_hosts,
+            max_redirects=0,
+            max_bytes=1024,
+            timeout=timeout,
+            allow_redirect_response=True,
         )
-        resp.raise_for_status()
-        return resp.content
+        return status, headers.get("location")
+
+    async def _fetch_external(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        allowed_hosts: tuple[str, ...] | None = None,
+        max_redirects: int = _MAX_EXTERNAL_REDIRECTS,
+        max_bytes: int = _MAX_EXTERNAL_BYTES,
+        timeout: float | None = None,
+        allow_redirect_response: bool = False,
+    ) -> tuple[int, str, dict[str, str], bytes]:
+        if max_redirects < 0 or max_bytes <= 0:
+            raise ValueError("外部请求限制无效")
+        current = str(url).strip()
+        visited: set[str] = set()
+        redirects = 0
+        request_headers = {
+            str(key): str(value)
+            for key, value in (headers or {}).items()
+            if str(key).casefold() not in {"cookie", "origin", "authorization"}
+        }
+        request_timeout = timeout or self.settings.request_timeout
+        while True:
+            parts, ip = await resolve_public_host(current, allowed_hosts=allowed_hosts)
+            canonical = parts.geturl()
+            if canonical in visited:
+                raise UnsafeUrl("外部请求检测到循环重定向")
+            visited.add(canonical)
+            async with _pinned_client(parts, ip, request_timeout) as external:
+                request = external.build_request(
+                    "GET",
+                    current,
+                    params=params if redirects == 0 else None,
+                    headers=request_headers,
+                )
+                response: httpx.Response | None = None
+                try:
+                    response = await external.send(request, stream=True)
+                    status = response.status_code
+                    response_headers = dict(response.headers)
+                    if status in _REDIRECT_STATUS_CODES:
+                        location = response_headers.get("location")
+                        if not location:
+                            raise UnsafeUrl("外部请求重定向缺少目标")
+                        if allow_redirect_response:
+                            return status, str(response.url), response_headers, b""
+                        redirects += 1
+                        if redirects > max_redirects:
+                            raise UnsafeUrl("外部请求重定向次数过多")
+                        current = urllib.parse.urljoin(current, location)
+                        continue
+                    if status < 200 or status >= 300:
+                        raise httpx.HTTPStatusError(
+                            f"external request returned {status}", request=response.request, response=response
+                        )
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes(262144):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise UnsafeUrl("外部响应超过大小限制")
+                        chunks.append(chunk)
+                    return status, str(response.url), response_headers, b"".join(chunks)
+                finally:
+                    if response is not None:
+                        await response.aclose()
+
+    async def fetch_bytes(
+        self, url: str, *, referer: str | None = None, timeout: float | None = None
+    ) -> bytes:
+        headers = {"User-Agent": self._ua, "Accept": "*/*"}
+        if referer:
+            headers["Referer"] = referer
+        _status, _final_url, _headers, body = await self._fetch_external(
+            url,
+            headers=headers,
+            allowed_hosts=ALLOWED_MEDIA_HOSTS,
+            timeout=timeout,
+        )
+        return body
 
     async def open_media(self, url: str, range_header: str | None = None) -> httpx.Response:
         headers = {
@@ -533,6 +736,30 @@ class BiliClient:
             headers["Range"] = range_header
         request = self._media_http.build_request("GET", url, headers=headers)
         return await self._media_http.send(request, stream=True)
+
+    async def open_media_pinned(self, url: str, range_header: str | None = None) -> _OwnedResponse:
+        """Open one media hop using the DNS result used for the connection."""
+        parts, ip = await resolve_public_host(url, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+        headers = {
+            "User-Agent": self._ua,
+            "Referer": WWW_REFERER,
+            "Origin": "https://www.bilibili.com",
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+        }
+        if range_header:
+            headers["Range"] = range_header
+        external = _pinned_client(parts, ip, 60.0)
+        response: httpx.Response | None = None
+        try:
+            request = external.build_request("GET", url, headers=headers)
+            response = await external.send(request, stream=True)
+            return _OwnedResponse(response, external)
+        except BaseException:
+            if response is not None:
+                await response.aclose()
+            await _close_owned_client(external)
+            raise
 
     async def head_media(self, url: str) -> httpx.Response:
         headers = {

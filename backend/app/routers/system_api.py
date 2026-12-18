@@ -283,8 +283,9 @@ async def test_translate_settings(request: Request):
                 "zh",
                 "en",
                 api_base=settings.translate_api_base,
-                api_key=settings.translate_api_key or settings.openai_api_key,
+                api_key=settings.translate_api_key,
                 model=settings.translate_model,
+                allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False)),
                 timeout=20.0,
             )
     except providers_mod.ProviderError as exc:

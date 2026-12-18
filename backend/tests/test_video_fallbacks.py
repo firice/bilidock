@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ class StubClient:
     def __init__(self) -> None:
         self.routes: list[dict[str, Any]] = []
         self.calls: list[dict[str, Any]] = []
+        self.settings = SimpleNamespace(secret_key="unit-test-secret")
 
     def on(self, url: str, match: dict[str, Any] | None = None, *payloads: Any) -> StubClient:
         self.routes.append({"url": url, "match": dict(match or {}), "payloads": list(payloads), "index": 0})
@@ -41,6 +43,9 @@ class StubClient:
                 raise payload
             return payload
         raise AssertionError(f"unexpected upstream call: {url} {query}")
+
+    async def get_external_json(self, url: str, *, params: Any = None, what: str = "", **_kwargs: Any) -> Any:
+        return await self.get_json(url, params=params, wbi=False, what=what)
 
     def urls(self) -> list[str]:
         return [call["url"] for call in self.calls]
@@ -496,7 +501,10 @@ async def test_sponsor_segments_normalize_and_filter_upstream_data():
     assert result == [{"start": 10.0, "end": 20.0, "category": "sponsor"}]
 
 
-async def test_sponsor_segments_fall_back_after_empty_server_response():
+async def test_sponsor_segments_fall_back_after_empty_server_response(monkeypatch):
+    async def allow_test_endpoint(*args, **kwargs):
+        return None
+    monkeypatch.setattr(video_service, "validate_remote_url", allow_test_endpoint)
     primary = "https://primary.example/api/skipSegments"
     fallback = "https://fallback.example/api/skipSegments"
     client = (
@@ -527,7 +535,7 @@ async def test_sponsor_segments_skip_requests_when_no_category_is_selected():
 
 async def test_sponsor_segments_timeout_returns_empty():
     class SlowClient:
-        async def get_json(self, *args, **kwargs):
+        async def get_external_json(self, *args, **kwargs):
             import asyncio
 
             await asyncio.sleep(5.1)

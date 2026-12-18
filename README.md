@@ -38,11 +38,14 @@
 cp .env.example .env
 docker compose pull
 docker compose up -d
-open http://localhost:3090
+open http://127.0.0.1:3090
 ```
 
 数据默认落在仓库目录下的 `./data`，换机器时把整个目录拷过去即可；
-宿主机端口可以在 `.env` 里用 `BILIDOCK_HOST_PORT` 改。
+宿主机端口默认只绑定到 `127.0.0.1`，可以在 `.env` 里用 `BILIDOCK_HOST_PORT` 改。
+需要从其他设备访问时，请通过反向代理提供 HTTPS，并按需调整端口绑定。
+
+API 认证默认开启（`BILIDOCK_AUTH_DISABLED=false`）。首次启动会在 `./data/app.token` 生成应用令牌；浏览器界面会自动建立会话。外部 API 客户端应先请求 `/api/auth/bootstrap` 获取 CSRF Cookie 和令牌，再用 `X-BiliDock-App-Token` 携带应用令牌、用 `X-CSRF-Token` 携带该令牌请求 `/api/auth/session`，之后复用返回的会话 Cookie 和 CSRF 令牌。只有在可信的本地开发环境中才应设置 `BILIDOCK_AUTH_DISABLED=true`。
 
 **登录 B 站账号**（可选，登录后能同步自己的收藏夹）：
 浏览器登录 bilibili.com → 开发者工具 → Application → Cookies → `https://www.bilibili.com` →
@@ -69,8 +72,10 @@ make lint
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `BILIDOCK_HOST_PORT` | `3090` | 宿主机端口 |
+| `BILIDOCK_HOST_PORT` | `3090` | 宿主机端口（默认只绑定 `127.0.0.1`） |
 | `BILIDOCK_IMAGE` | `ghcr.io/firice/bilidock:latest` | 使用的镜像 |
+| `BILIDOCK_AUTH_DISABLED` | `false` | 是否关闭 API 认证；公网部署不要关闭 |
+| `BILIDOCK_APP_TOKEN` | 空 | 应用令牌；留空时自动生成并保存到 `data/app.token` |
 | `BILIDOCK_SESSDATA` | 空 | B 站登录 Cookie |
 | `BILIDOCK_ASR_PROVIDER` | `xfyun` | 转写引擎 |
 | `BILIDOCK_ASR_MODEL` | `sensevoice` | 离线引擎的模型 |

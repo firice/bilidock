@@ -1,5 +1,5 @@
 import { computed, reactive, ref, watch } from 'vue'
-import { api, isAborted } from './api'
+import { api, initializeAuth, isAborted } from './api'
 
 export const lightbox = ref(null)
 
@@ -101,8 +101,16 @@ function reportError(err, fallback) {
 }
 
 export async function bootstrap() {
+  try {
+    await initializeAuth()
+  } catch (err) {
+    reportError(err, '初始化应用认证失败')
+    store.ready = true
+    return false
+  }
   await Promise.allSettled([loadSettings(), loadHealth(), loadHistory(), loadFavorites()])
   store.ready = true
+  return true
 }
 
 export async function loadSettings() {

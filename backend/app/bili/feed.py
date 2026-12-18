@@ -46,7 +46,7 @@ async def recommend(client: BiliClient, page: int = 1) -> dict[str, Any]:
     for raw in data.get("item") or []:
         if raw.get("goto") not in (None, "av", "recommend"):
             continue
-        item = video_item_from_archive(raw)
+        item = video_item_from_archive(raw, secret=client.settings.secret_key)
         if item["bvid"]:
             items.append(item)
     return {"items": items, "page": page, "hasMore": True}
@@ -55,7 +55,7 @@ async def recommend(client: BiliClient, page: int = 1) -> dict[str, Any]:
 async def popular(client: BiliClient, page: int = 1) -> dict[str, Any]:
     payload = await client.get_json(POPULAR_URL, params={"ps": 20, "pn": page}, what="热门")
     data = payload.get("data") or {}
-    items = [video_item_from_archive(v) for v in data.get("list") or []]
+    items = [video_item_from_archive(v, secret=client.settings.secret_key) for v in data.get("list") or []]
     return {
         "items": items,
         "page": page,
@@ -69,7 +69,7 @@ async def ranking(client: BiliClient, rid: int = 0) -> dict[str, Any]:
     data = payload.get("data") or {}
     items = []
     for idx, raw in enumerate(data.get("list") or [], 1):
-        item = video_item_from_archive(raw)
+        item = video_item_from_archive(raw, secret=client.settings.secret_key)
         item["rank"] = idx
         item["badges"] = [f"NO.{idx}"] + item["badges"]
         items.append(item)
@@ -102,5 +102,5 @@ async def live_recommend(client: BiliClient) -> dict[str, Any]:
             "tags": raw.get("tag") or raw.get("tags"),
             "face": raw.get("face"),
         }
-        items.append(live_item(room))
+        items.append(live_item(room, secret=client.settings.secret_key))
     return {"items": items}

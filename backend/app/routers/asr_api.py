@@ -19,8 +19,9 @@ from ..bili import playlist as playlist_service
 from ..bili import video as video_service
 from ..config import Settings
 from ..jobs import error_summary
-from ..media_token import is_allowed
+from ..media_token import ALLOWED_MEDIA_HOSTS, is_allowed
 from ..store import Store
+from ..url_security import UnsafeUrl, validate_remote_url
 
 router = APIRouter(prefix="/api/asr", tags=["asr"])
 
@@ -235,6 +236,10 @@ async def create_job(request: Request, payload: AsrJobPayload):
     if source == "url":
         if not payload.url or not is_allowed(payload.url):
             raise HTTPException(status_code=400, detail={"code": "bad_url", "message": "不支持的音频地址"})
+        try:
+            await validate_remote_url(payload.url, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+        except UnsafeUrl as exc:
+            raise HTTPException(status_code=400, detail={"code": "bad_url", "message": str(exc)}) from exc
     elif not payload.bvid or not payload.cid:
         raise HTTPException(status_code=400, detail={"code": "missing_args", "message": "缺少 bvid / cid"})
     job = request.app.state.asr.start(payload.model_dump())

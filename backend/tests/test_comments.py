@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ class RecordingClient:
         self.pages = pages
         self.logged_in = logged_in
         self.calls: list[dict[str, Any]] = []
+        self.settings = SimpleNamespace(secret_key="unit-test-secret")
 
     async def get_json(
         self,

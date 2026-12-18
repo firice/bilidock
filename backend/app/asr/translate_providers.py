@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from ..url_security import UnsafeUrl, validate_remote_url
+
 TimeoutValue = float | httpx.Timeout
 
 MICROSOFT_URL = "https://edge.microsoft.com/translate/translatetext"
@@ -379,6 +381,7 @@ async def _translate_all(
     api_key: str = "",
     model: str = "",
     timeout: TimeoutValue = 30.0,
+    allow_private: bool = False,
 ) -> list[str]:
     if provider == "microsoft":
         return await _translate_microsoft(client, texts, source, target, timeout)
@@ -393,6 +396,13 @@ async def _translate_all(
     else:
         base = (api_base or "https://index-translate.bilibili.com/v1").rstrip("/")
     url = f"{base}/chat/completions"
+    if provider == "openai":
+        try:
+            await validate_remote_url(url, allow_private=allow_private)
+            if not allow_private and not url.lower().startswith("https://"):
+                raise UnsafeUrl("OpenAI 兼容接口必须使用 HTTPS")
+        except UnsafeUrl as exc:
+            raise ProviderError("openai", str(exc)) from exc
     chunk = BILIBILI_CHUNK if provider == "bilibili" else OTHER_CHUNK
     out: list[str] = []
     for text in texts:
@@ -427,6 +437,7 @@ async def translate(
     api_key: str = "",
     model: str = "",
     timeout: TimeoutValue = 30.0,
+    allow_private: bool = False,
 ) -> list[str]:
 
     provider = (provider_id or "bilibili").lower()
@@ -439,6 +450,7 @@ async def translate(
         "api_key": api_key,
         "model": model,
         "timeout": timeout,
+        "allow_private": allow_private,
     }
 
     if _same_language(source, target):

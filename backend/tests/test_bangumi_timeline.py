@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import httpx
 
 from app.bili import bangumi as bangumi_service
@@ -44,6 +46,7 @@ class _Client:
     def __init__(self, payload):
         self.payload = payload
         self.calls: list[dict] = []
+        self.settings = SimpleNamespace(secret_key="unit-test-secret")
 
     async def get_json(self, url, **kwargs):
         self.calls.append({"url": url, **kwargs})

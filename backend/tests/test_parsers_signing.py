@@ -17,6 +17,8 @@ from app.bili.parsers import (
 from app.linkhandler import parse_url
 from app.media_token import ALLOWED_MEDIA_HOSTS, decode, image_proxied, is_allowed, proxied, sign, verify
 
+SECRET = "unit-test-secret"
+
 
 class TestParsers:
     def test_strip_html_unescapes_entities(self):
@@ -38,13 +40,14 @@ class TestParsers:
         assert stat["reply"] == 2
 
     def test_img_goes_through_same_origin_proxy(self):
-        proxied_url = img("//i0.hdslb.com/bfs/archive/abc.jpg")
+        proxied_url = img("//i0.hdslb.com/bfs/archive/abc.jpg", SECRET)
         assert proxied_url.startswith("/img?u=")
+        assert "sig=" in proxied_url
         assert "https://i0.hdslb.com" not in proxied_url
         assert img(None) == ""
 
     def test_owner_of_falls_back_to_avatar_field(self):
-        owner = owner_of({"uid": 7, "uname": "UP", "avatar": "https://i0.hdslb.com/a.jpg"})
+        owner = owner_of({"uid": 7, "uname": "UP", "avatar": "https://i0.hdslb.com/a.jpg"}, secret=SECRET)
         assert owner == {"mid": 7, "name": "UP", "avatar": owner["avatar"]}
         assert owner["avatar"].startswith("/img?u=")
 
@@ -64,7 +67,7 @@ class TestParsers:
             "pubdate": 1700000000,
             "is_paid": 1,
         }
-        item = video_item_from_view(payload, page=2)
+        item = video_item_from_view(payload, page=2, secret=SECRET)
         assert item["bvid"] == "BV1xx411c7mD"
         assert item["cid"] == 222
         assert item["title"] == "标题"
@@ -86,7 +89,8 @@ class TestParsers:
                 "author": "UP",
                 "mid": 7,
                 "upic": "//i0.hdslb.com/f.jpg",
-            }
+            },
+            secret=SECRET,
         )
         assert item["duration"] == 754
         assert item["stat"]["view"] == 1234
@@ -94,7 +98,7 @@ class TestParsers:
         assert item["owner"]["avatar"].startswith("/img?u=")
 
     def test_video_item_from_archive_uses_numeric_id_without_goto(self):
-        item = video_item_from_archive({"id": 80433022, "title": "视频"})
+        item = video_item_from_archive({"id": 80433022, "title": "视频"}, secret=SECRET)
         assert item["aid"] == 80433022
         assert item["bvid"] == "BV1GJ411x7h7"
 
@@ -109,7 +113,8 @@ class TestParsers:
                 "online": 1234,
                 "area_v2_name": "游戏",
                 "live_status": 1,
-            }
+            },
+            secret=SECRET,
         )
         assert item["type"] == "live"
         assert item["roomId"] == 6
@@ -119,7 +124,7 @@ class TestParsers:
         assert item["area"] == "游戏"
 
     def test_live_item_marks_offline_rooms(self):
-        assert live_item({"roomid": 1, "live_status": 0})["badges"] == ["未开播"]
+        assert live_item({"roomid": 1, "live_status": 0}, secret=SECRET)["badges"] == ["未开播"]
 
     def test_user_item_keeps_search_fields(self):
         item = user_item(
@@ -131,7 +136,8 @@ class TestParsers:
                 "fans": 10,
                 "videos": 3,
                 "level": 6,
-            }
+            },
+            secret=SECRET,
         )
         assert item["type"] == "user"
         assert item["mid"] == 42
@@ -198,10 +204,13 @@ class TestMediaToken:
         assert decode(token) == url
         assert verify("secret", url, path.split("sig=")[1])
 
-    def test_image_proxy_has_no_signature(self):
-        path = image_proxied("https://i0.hdslb.com/a.jpg")
+    def test_image_proxy_has_signature(self):
+        path = image_proxied("https://i0.hdslb.com/a.jpg", SECRET)
         assert path.startswith("/img?u=")
-        assert decode(path.split("u=")[1]) == "https://i0.hdslb.com/a.jpg"
+        assert "sig=" in path
+        assert decode(path.split("u=")[1].split("&")[0]) == "https://i0.hdslb.com/a.jpg"
+        assert verify(SECRET, "https://i0.hdslb.com/a.jpg", path.split("sig=", 1)[1])
+        assert image_proxied("https://i0.hdslb.com/a.jpg") == ""
 
     def test_decode_rejects_invalid_base64(self):
         with pytest.raises(ValueError):
@@ -231,9 +240,9 @@ class TestMediaToken:
             "https://archive.biliimg.com/bfs/archive/b.jpg",
             "https://archive.bilibiliimg.com/bfs/archive/c.jpg",
         ):
-            path = image_proxied(raw)
+            path = image_proxied(raw, SECRET)
             assert path.startswith("/img?u=")
-            assert is_allowed(decode(path.split("u=", 1)[1]))
+            assert is_allowed(decode(path.split("u=", 1)[1].split("&", 1)[0]))
         assert is_allowed("https://sub.i0.hdslb.com/a.jpg")
         assert not is_allowed("https://hdslb.com.evil.com/a.jpg")
         assert not is_allowed("ftp://i0.hdslb.com/a.jpg")

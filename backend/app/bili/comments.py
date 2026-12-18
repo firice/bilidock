@@ -52,18 +52,18 @@ def _total_replies(cursor: dict[str, Any]) -> int:
     return 0
 
 
-def _user(member: dict[str, Any] | None) -> dict[str, Any]:
+def _user(member: dict[str, Any] | None, *, secret: str = "") -> dict[str, Any]:
     member = member or {}
     return {
         "mid": parse_int(member.get("mid")),
         "name": member.get("uname") or "",
-        "avatar": img(member.get("avatar")),
+        "avatar": img(member.get("avatar"), secret),
         "level": parse_int((member.get("level_info") or {}).get("current_level")),
         "vip": bool((member.get("vip") or {}).get("vipStatus")),
     }
 
 
-def _pictures(content: dict[str, Any]) -> list[dict[str, Any]]:
+def _pictures(content: dict[str, Any], *, secret: str = "") -> list[dict[str, Any]]:
     candidates: list[Any] = []
     for key in ("pictures", "picture"):
         value = content.get(key)
@@ -90,7 +90,7 @@ def _pictures(content: dict[str, Any]) -> list[dict[str, Any]]:
     for pic in candidates:
         if not isinstance(pic, dict):
             continue
-        src = img(pic.get("img_src") or pic.get("url") or pic.get("src") or pic.get("image_url"))
+        src = img(pic.get("img_src") or pic.get("url") or pic.get("src") or pic.get("image_url"), secret)
         if not src or src in seen:
             continue
         seen.add(src)
@@ -104,27 +104,27 @@ def _pictures(content: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def parse_comment(item: dict[str, Any], *, is_top: bool = False) -> dict[str, Any]:
+def parse_comment(item: dict[str, Any], *, is_top: bool = False, secret: str = "") -> dict[str, Any]:
     content = item.get("content") or {}
     text = strip_html(content.get("message"))
     jump = content.get("jump_url") or {}
     mention_url = next((u for u in jump if str(u).startswith("http")), None) if isinstance(jump, dict) else None
     if mention_url and text.endswith("..."):
         text = text + "\n" + mention_url
-    replies = [parse_comment(r) for r in (item.get("replies") or [])[:3]]
+    replies = [parse_comment(r, secret=secret) for r in (item.get("replies") or [])[:3]]
     return {
         "id": str(item.get("rpid_str") or item.get("rpid") or ""),
         "rootId": parse_int(item.get("root")),
         "parentId": parse_int(item.get("parent")),
         "oid": parse_int(item.get("oid")),
-        "user": _user(item.get("member")),
+        "user": _user(item.get("member"), secret=secret),
         "content": text,
         "likes": parse_int(item.get("like")),
         "ctime": parse_int(item.get("ctime")),
         "replyCount": parse_int(item.get("rcount")),
         "isTop": bool(is_top or item.get("isTop")),
         "isUpLiked": bool((item.get("up_action") or {}).get("like")),
-        "pictures": _pictures(content),
+        "pictures": _pictures(content, secret=secret),
         "replies": replies,
         "location": (item.get("reply_control") or {}).get("location") or "",
     }
@@ -165,9 +165,9 @@ async def get_comments(
     items: list[dict[str, Any]] = []
     if not cursor_in:
         for top in top_replies:
-            items.append(parse_comment(top, is_top=True))
+            items.append(parse_comment(top, is_top=True, secret=client.settings.secret_key))
     for reply in replies:
-        items.append(parse_comment(reply))
+        items.append(parse_comment(reply, secret=client.settings.secret_key))
     next_cursor = parse_int(cursor.get("next"))
     is_end = bool(cursor.get("is_end")) or next_cursor <= 0
     total = parse_int(cursor.get("all_count"))
@@ -252,7 +252,7 @@ async def get_replies(
             is_end = True
             break
         for reply in replies:
-            item = parse_comment(reply)
+            item = parse_comment(reply, secret=client.settings.secret_key)
             key = item["id"]
             if key and key in seen:
                 continue

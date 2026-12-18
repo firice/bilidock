@@ -10,8 +10,9 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import websockets
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 
+from ..auth import AuthError, AuthManager, validate_origin
 from ..bili import live as live_service
 
 router = APIRouter(tags=["live"])
@@ -197,7 +198,20 @@ def simplify_message(obj: dict[str, Any]) -> dict[str, Any] | None:
 
 @router.websocket("/ws/live/{room_id}")
 async def live_danmaku(ws: WebSocket, room_id: int):
-    await ws.accept()
+    settings = ws.app.state.settings
+    auth = getattr(ws.app.state, "auth", AuthManager())
+    if auth.disabled(settings):
+        await ws.accept()
+    else:
+        try:
+            validate_origin(ws, settings)
+            session = auth.session(ws, settings)
+            if session is None:
+                raise AuthError(401, "auth_required", "需要应用登录")
+            await ws.accept()
+        except AuthError:
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
     client = ws.app.state.bili
     try:
         info = await live_service.get_danmu_info(client, room_id)

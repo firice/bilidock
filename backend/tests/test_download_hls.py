@@ -5,10 +5,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app import downloads as downloads_module
 from app.downloads import Downloads
+from app.url_security import UnsafeUrl
 
 
 class FakeStore:
@@ -132,6 +134,266 @@ def install_ffmpeg(monkeypatch, lines: list[str] | None = None, code: int = 0) -
 
     monkeypatch.setattr(downloads_module, "subprocess", FakeSubprocess(fake_popen))
     return calls
+
+
+@pytest.mark.asyncio
+async def test_external_download_validates_redirects_closes_responses_and_strips_credentials(monkeypatch, tmp_path):
+    responses = {
+        "https://upos-sz.bilivideo.com/start": (302, {"location": "/video.mp4"}, b""),
+        "https://upos-sz.bilivideo.com/video.mp4": (200, {"content-length": "6"}, b"video!"),
+    }
+    requests: list[httpx.Request] = []
+    validated: list[tuple[str, tuple[str, ...] | None]] = []
+    closed: list[str] = []
+
+    async def fake_validate(url, *, allowed_hosts=None, **_kwargs):
+        validated.append((url, allowed_hosts))
+
+    class FakeResponse:
+        def __init__(self, url, status, headers, body):
+            self.url = url
+            self.status_code = status
+            self.headers = headers
+            self.body = body
+
+        async def aiter_bytes(self, _chunk_size):
+            yield self.body
+
+        async def aclose(self):
+            closed.append(self.url)
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+            assert kwargs["cookies"] == {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def build_request(self, method, url, headers=None):
+            request = httpx.Request(method, url, headers=headers or {})
+            # Simulate a client cookie jar and a caller that tried to add Origin.
+            request.headers["Cookie"] = "SESSDATA=secret"
+            request.headers["Origin"] = "https://www.bilibili.com"
+            requests.append(request)
+            return request
+
+        async def send(self, request, *, stream):
+            assert stream is True
+            status, headers, body = responses[str(request.url)]
+            return FakeResponse(str(request.url), status, headers, body)
+
+    monkeypatch.setattr(downloads_module, "validate_remote_url", fake_validate)
+    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    target = tmp_path / "video.mp4"
+    size = await downloads_module._download_external_file(
+        "https://upos-sz.bilivideo.com/start",
+        target,
+        headers={
+            "Referer": "https://www.bilibili.com/",
+            "User-Agent": "test-agent",
+            "Cookie": "caller-cookie",
+            "Origin": "https://evil.example",
+        },
+        max_bytes=10,
+    )
+
+    assert size == 6
+    assert target.read_bytes() == b"video!"
+    assert [url for url, _ in validated] == list(responses)
+    assert all(hosts for _, hosts in validated)
+    assert closed == list(responses)
+    for request in requests:
+        assert request.headers.get("Referer") == "https://www.bilibili.com/"
+        assert request.headers.get("User-Agent") == "test-agent"
+        assert "cookie" not in request.headers
+        assert "origin" not in request.headers
+
+
+@pytest.mark.asyncio
+async def test_external_download_rejects_untrusted_redirect_before_request(monkeypatch, tmp_path):
+    start_url = "https://upos-sz.bilivideo.com/start"
+    target_url = "https://attacker.example/video.mp4"
+    validated: list[str] = []
+    requested: list[str] = []
+    closed: list[str] = []
+
+    async def fake_validate(url, *, allowed_hosts=None, **_kwargs):
+        assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+        validated.append(url)
+        if url == target_url:
+            raise UnsafeUrl("目标域名不在允许列表中")
+
+    class FakeResponse:
+        status_code = 302
+        headers = {"location": target_url}
+
+        async def aclose(self):
+            closed.append(start_url)
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers or {})
+
+        async def send(self, request, *, stream):
+            assert stream is True
+            requested.append(str(request.url))
+            return FakeResponse()
+
+    monkeypatch.setattr(downloads_module, "validate_remote_url", fake_validate)
+    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(UnsafeUrl, match="允许列表"):
+        await downloads_module._download_external_file(start_url, tmp_path / "blocked.mp4")
+
+    assert validated == [start_url, target_url]
+    assert requested == [start_url]
+    assert closed == [start_url]
+
+
+@pytest.mark.asyncio
+async def test_external_download_enforces_redirect_limit(monkeypatch, tmp_path):
+    urls = [
+        "https://upos-sz.bilivideo.com/start",
+        "https://upos-sz.bilivideo.com/second",
+        "https://upos-sz.bilivideo.com/third",
+    ]
+    requested: list[str] = []
+    closed: list[str] = []
+
+    async def allow_test_url(_url, *, allowed_hosts=None, **_kwargs):
+        assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+
+    class FakeResponse:
+        status_code = 302
+
+        def __init__(self, url):
+            self.url = url
+            self.headers = {"location": urls[requested.index(url) + 1]}
+
+        async def aclose(self):
+            closed.append(self.url)
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers or {})
+
+        async def send(self, request, *, stream):
+            assert stream is True
+            url = str(request.url)
+            requested.append(url)
+            return FakeResponse(url)
+
+    monkeypatch.setattr(downloads_module, "validate_remote_url", allow_test_url)
+    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(RuntimeError, match="重定向次数过多"):
+        await downloads_module._download_external_file(
+            urls[0], tmp_path / "too-many.mp4", max_redirects=1
+        )
+
+    assert requested == urls[:2]
+    assert closed == urls[:2]
+
+
+@pytest.mark.asyncio
+async def test_external_download_enforces_streamed_size_limit_and_cleans_partial_file(monkeypatch, tmp_path):
+    closed: list[bool] = []
+
+    async def allow_test_url(_url, *, allowed_hosts=None, **_kwargs):
+        assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+
+    class FakeResponse:
+        status_code = 200
+        headers = {}
+
+        async def aiter_bytes(self, _chunk_size):
+            yield b"1234"
+            yield b"5678"
+
+        async def aclose(self):
+            closed.append(True)
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def build_request(self, method, url, headers=None):
+            return httpx.Request(method, url, headers=headers or {})
+
+        async def send(self, _request, *, stream):
+            assert stream is True
+            return FakeResponse()
+
+    monkeypatch.setattr(downloads_module, "validate_remote_url", allow_test_url)
+    monkeypatch.setattr(downloads_module.httpx, "AsyncClient", FakeClient)
+    target = tmp_path / "oversized.mp4"
+    with pytest.raises(RuntimeError, match="大小限制"):
+        await downloads_module._download_external_file(
+            "https://upos-sz.bilivideo.com/video.mp4", target, max_bytes=6
+        )
+
+    assert closed == [True]
+    assert not target.exists()
+
+
+def test_mixed_download_uses_safe_external_stream_helper(settings, store, ctx, monkeypatch):
+    downloads = Downloads(settings, None, store, None)
+    requested: list[dict[str, object]] = []
+    raw_url = "https://upos-sz.bilivideo.com/progressive.mp4"
+
+    async def fake_progressive(*_args):
+        return {"rawUrl": raw_url, "quality": 80, "size": 2048}
+
+    async def fake_download(url, destination, *, headers, max_redirects, on_progress):
+        requested.append(
+            {"url": url, "headers": headers, "max_redirects": max_redirects}
+        )
+        destination.write_bytes(b"v" * 2048)
+        on_progress(2048)
+        return 2048
+
+    monkeypatch.setattr(downloads, "_fetch_progressive", fake_progressive)
+    monkeypatch.setattr(downloads_module, "_download_external_file", fake_download)
+    result = downloads._run_mixed(ctx, {}, "BV1xx411c7mD", 123, 80, "测试视频", 1, False)
+
+    assert requested == [
+        {
+            "url": raw_url,
+            "headers": {
+                "Referer": "https://www.bilibili.com/",
+                "User-Agent": settings.user_agent,
+            },
+            "max_redirects": settings.media_proxy_max_redirects,
+        }
+    ]
+    assert result["transcoded"] is False
+    assert Path(result["path"]).stat().st_size == 2048
 
 
 def test_hls_without_cast_provider_reports_clear_error(settings, store, ctx):

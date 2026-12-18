@@ -7,7 +7,9 @@ BiliDock 的完整 OpenAPI 文档由运行中的 FastAPI 自动生成：
 - `GET /openapi.json`：OpenAPI 3 schema。
 - `GET /api-docs`：项目提供的 API 文档入口。
 
-本文列出 AI 转写常用接口。接口地址默认是 `http://localhost:3090`，响应为 JSON；错误通常使用 HTTP 4xx/5xx 和 `detail` 或 `error` 字段。
+本文列出 AI 转写常用接口。接口地址默认是 `http://127.0.0.1:3090`，响应为 JSON；错误通常使用 HTTP 4xx/5xx 和 `detail` 或 `error` 字段。
+
+API 认证默认开启。浏览器会自动完成会话初始化；外部客户端应先请求 `GET /api/auth/bootstrap` 获取 CSRF Cookie 和令牌，再用 `X-BiliDock-App-Token` 携带数据目录中的 `app.token`、用 `X-CSRF-Token` 携带该令牌请求 `POST /api/auth/session`，之后复用返回的会话 Cookie 和 CSRF 令牌访问其他接口。
 
 ## 任务流程
 

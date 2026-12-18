@@ -4,10 +4,12 @@ services:
     container_name: bilidock
     restart: unless-stopped
     ports:
-      - "${BILIDOCK_HOST_PORT:-3090}:8080"
+      - "127.0.0.1:${BILIDOCK_HOST_PORT:-3090}:8080"
     environment:
       BILIDOCK_DATA_DIR: ${BILIDOCK_DATA_DIR:-/data}
       BILIDOCK_PORT: "8080"
+      BILIDOCK_AUTH_DISABLED: ${BILIDOCK_AUTH_DISABLED:-false}
+      BILIDOCK_APP_TOKEN: ${BILIDOCK_APP_TOKEN:-}
       BILIDOCK_ASR_PROVIDER: ${BILIDOCK_ASR_PROVIDER:-xfyun}
       BILIDOCK_ASR_MODEL: ${BILIDOCK_ASR_MODEL:-sensevoice}
       BILIDOCK_ASR_DEVICE: ${BILIDOCK_ASR_DEVICE:-auto}

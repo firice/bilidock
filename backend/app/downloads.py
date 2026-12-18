@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -19,13 +20,19 @@ from .bili.client import BiliClient
 from .cast import CastService
 from .config import Settings
 from .jobs import JobContext, JobManager
+from .media_token import ALLOWED_MEDIA_HOSTS
 from .store import Store
+from .url_security import validate_remote_url
 
 _SAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
 MAX_FILENAME_BYTES = 255
 MAX_TITLE_BYTES = 200
+_MAX_EXTERNAL_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_EXTERNAL_REDIRECTS = 3
+_EXTERNAL_CHUNK_SIZE = 262144
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 
 
 _FORMATTERS = {
@@ -63,6 +70,102 @@ def safe_filename(name: str, fallback: str = "bilibili") -> str:
 
 def safe_bvid(bvid: str) -> str:
     return safe_filename(bvid, "video")
+
+
+def _external_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    """Keep media request headers free of browser credentials and origin data."""
+
+    return {
+        str(key): str(value)
+        for key, value in (headers or {}).items()
+        if str(key).casefold() not in {"cookie", "origin"}
+    }
+
+
+async def _download_external_file(
+    url: str,
+    destination: Path,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 60.0,
+    max_bytes: int = _MAX_EXTERNAL_BYTES,
+    max_redirects: int = _MAX_EXTERNAL_REDIRECTS,
+    on_progress: Callable[[int], None] | None = None,
+) -> int:
+    """Stream an allow-listed media URL without forwarding browser credentials.
+
+    Redirects are handled one at a time so that every target is validated before
+    it is requested.  Responses are closed before moving to the next hop and the
+    byte limit applies both to the announced and actual response size.
+    """
+
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if max_redirects < 0:
+        raise ValueError("max_redirects must be non-negative")
+    max_bytes = min(int(max_bytes), _MAX_EXTERNAL_BYTES)
+    max_redirects = min(int(max_redirects), _MAX_EXTERNAL_REDIRECTS)
+    request_headers = _external_headers(headers)
+    current = str(url).strip()
+    redirects = 0
+    destination_touched = False
+
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=max(0.1, min(float(timeout), 900.0)),
+            trust_env=False,
+            cookies={},
+        ) as client:
+            while True:
+                await validate_remote_url(current, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+                response: httpx.Response | None = None
+                try:
+                    request = client.build_request("GET", current, headers=request_headers)
+                    # build_request may merge a client's cookie jar.  Remove these
+                    # headers again so this helper never sends Cookie or Origin.
+                    for key in list(request.headers):
+                        if key.casefold() in {"cookie", "origin"}:
+                            del request.headers[key]
+                    response = await client.send(request, stream=True)
+                    status = response.status_code
+                    if status in _REDIRECT_STATUS_CODES:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise RuntimeError("直链服务器重定向缺少目标")
+                        redirects += 1
+                        if redirects > max_redirects:
+                            raise RuntimeError("直链服务器重定向次数过多")
+                        current = urljoin(current, location)
+                        continue
+                    if status < 200 or status >= 300:
+                        raise RuntimeError(f"直链下载失败（HTTP {status}）")
+                    announced = response.headers.get("content-length")
+                    if announced:
+                        try:
+                            announced_size = int(announced)
+                        except ValueError as exc:
+                            raise RuntimeError("直链服务器返回了无效大小") from exc
+                        if announced_size < 0 or announced_size > max_bytes:
+                            raise RuntimeError("直链下载超过大小限制")
+                    total = 0
+                    with destination.open("wb") as handle:
+                        destination_touched = True
+                        async for chunk in response.aiter_bytes(_EXTERNAL_CHUNK_SIZE):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise RuntimeError("直链下载超过大小限制")
+                            handle.write(chunk)
+                            if on_progress is not None:
+                                on_progress(total)
+                    return total
+                finally:
+                    if response is not None:
+                        await response.aclose()
+    except Exception:
+        if destination_touched:
+            destination.unlink(missing_ok=True)
+        raise
 
 
 def _stream_output_args(mode: str, merge_audio: bool) -> list[str]:
@@ -205,23 +308,22 @@ class Downloads:
         expected = int(stream.get("size") or 0)
 
         async def grab() -> None:
-            async with (
-                httpx.AsyncClient(follow_redirects=True, timeout=60) as client,
-                client.stream("GET", stream["rawUrl"], headers=headers) as resp,
-            ):
-                resp.raise_for_status()
-                done = 0
-                with tmp.open("wb") as fh:
-                    async for chunk in resp.aiter_bytes(262144):
-                        fh.write(chunk)
-                        done += len(chunk)
-                        ctx.check()
-                        if expected:
-                            ctx.update(
-                                stage="下载中",
-                                progress=min(0.97, 0.06 + 0.9 * done / expected),
-                                message=f"{done // 1048576}MB / {expected // 1048576}MB",
-                            )
+            def progress(done: int) -> None:
+                ctx.check()
+                if expected:
+                    ctx.update(
+                        stage="下载中",
+                        progress=min(0.97, 0.06 + 0.9 * done / expected),
+                        message=f"{done // 1048576}MB / {expected // 1048576}MB",
+                    )
+
+            await _download_external_file(
+                stream["rawUrl"],
+                tmp,
+                headers=headers,
+                max_redirects=self.settings.media_proxy_max_redirects,
+                on_progress=progress,
+            )
 
         try:
             asyncio.run(grab())

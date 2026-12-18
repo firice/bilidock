@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     model_dir: Path | None = None
     tmp_dir: Path | None = None
     secret_key: str = ""
+    app_token: str = ""
+    auth_disabled: bool = False
+    auth_session_ttl: int = 86400
+    auth_cookie_secure: bool = False
 
     sessdata: str = ""
     bili_jct: str = ""
@@ -77,6 +81,7 @@ class Settings(BaseSettings):
     openai_asr_model: str = "whisper-1"
     openai_chat_model: str = "gpt-4o-mini"
     openai_timeout: float = 300.0
+    allow_private_ai_endpoints: bool = False
 
     translate_provider: str = "bilibili"
     translate_api_base: str = ""
@@ -120,6 +125,21 @@ class Settings(BaseSettings):
                         pass
             except OSError:
                 self.secret_key = secrets.token_urlsafe(48)
+        if not self.app_token:
+            token_file = base / "app.token"
+            try:
+                token_file.parent.mkdir(parents=True, exist_ok=True)
+                if token_file.exists():
+                    self.app_token = token_file.read_text(encoding="utf-8").strip()
+                if not self.app_token:
+                    self.app_token = secrets.token_urlsafe(48)
+                    token_file.write_text(self.app_token, encoding="utf-8")
+                    try:
+                        token_file.chmod(0o600)
+                    except OSError:
+                        pass
+            except OSError:
+                self.app_token = secrets.token_urlsafe(48)
 
     def ensure_dirs(self) -> None:
         for path in (

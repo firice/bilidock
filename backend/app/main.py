@@ -15,6 +15,13 @@ from fastapi.staticfiles import StaticFiles
 from swagger_ui_bundle import swagger_ui_path
 
 from .asr.manager import AsrManager
+from .auth import (
+    APP_TOKEN_HEADER,
+    AuthError,
+    AuthManager,
+    enforce_request,
+    error_response,
+)
 from .bili.client import BiliClient
 from .bili.errors import BiliError
 from .cast import CastService
@@ -145,11 +152,22 @@ def create_app() -> FastAPI:
         return schema
 
     app.openapi = openapi_with_error_envelope
+    auth = AuthManager()
+    app.state.auth = auth
+
+    @app.middleware("http")
+    async def application_auth(request: Request, call_next):
+        try:
+            await enforce_request(request, auth)
+        except AuthError as exc:
+            return error_response(exc)
+        return await call_next(request)
+
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["content-range", "accept-ranges", "content-length"],
@@ -177,6 +195,67 @@ def create_app() -> FastAPI:
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError):
         return UTF8JSONResponse(status_code=400, content=_error("bad_request", str(exc)))
+
+    @app.get("/api/auth/bootstrap", include_in_schema=False)
+    async def auth_bootstrap(request: Request):
+        current_settings = auth.settings(request)
+        session = auth.session(request, current_settings)
+        if session is None:
+            session_cookie, session = auth.new_session(current_settings)
+            response = UTF8JSONResponse(
+                {
+                    "authDisabled": auth.disabled(current_settings),
+                    "authenticated": True,
+                    "csrfToken": session.csrf_token,
+                }
+            )
+            auth.set_session_cookies(response, current_settings, session_cookie, session)
+            response.headers["cache-control"] = "no-store"
+            return response
+        csrf_token = session.csrf_token
+        response = UTF8JSONResponse(
+            {
+                "authDisabled": auth.disabled(current_settings),
+                "authenticated": True,
+                "csrfToken": csrf_token,
+            }
+        )
+        auth.set_bootstrap_csrf_cookie(response, request, current_settings, csrf_token)
+        response.headers["cache-control"] = "no-store"
+        return response
+
+    @app.post("/api/auth/session", include_in_schema=False)
+    async def auth_session(request: Request):
+        current_settings = auth.settings(request)
+        if auth.disabled(current_settings):
+            response = UTF8JSONResponse({"authenticated": True, "authDisabled": True})
+            session_cookie, session = auth.new_session(current_settings)
+            auth.set_session_cookies(response, current_settings, session_cookie, session)
+            return response
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        candidate = (
+            request.headers.get(APP_TOKEN_HEADER)
+            or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            or payload.get("token")
+            or payload.get("appToken")
+        )
+        if not auth.valid_app_token(current_settings, candidate):
+            return error_response(AuthError(401, "invalid_app_token", "应用令牌无效"))
+        session_cookie, session = auth.new_session(current_settings)
+        response = UTF8JSONResponse(
+            {
+                "authenticated": True,
+                "expiresAt": session.expires_at,
+                "csrfToken": session.csrf_token,
+            }
+        )
+        auth.set_session_cookies(response, current_settings, session_cookie, session)
+        return response
 
     app.include_router(system_api.router)
     app.include_router(maintenance_api.router)

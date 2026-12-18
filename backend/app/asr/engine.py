@@ -1,20 +1,39 @@
 from __future__ import annotations
 
+import ipaddress
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from ..media_token import ALLOWED_MEDIA_HOSTS
+from ..url_security import UnsafeUrl, validate_remote_url_sync
 from .formats import Segment, Transcript
 from .urls import normalize_openai_base_url
 
 Progress = Callable[[float, str], None]
+
+
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_MAX_AUDIO_REDIRECTS = 3
+_MAX_AUDIO_DOWNLOAD_BYTES = 512 * 1024 * 1024
+_MAX_AUDIO_DOWNLOAD_SECONDS = 900.0
+_DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_DOWNLOAD_CONNECT_TIMEOUT = 30.0
+_DOWNLOAD_READ_TIMEOUT = 15.0
+_DOWNLOAD_DNS_TIMEOUT = 5.0
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="asr-dns")
 
 
 class TranscribeError(RuntimeError):
@@ -66,7 +85,19 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
     ):
         self.settings = settings
 
-        self.base_url = normalize_openai_base_url(base_url or settings.openai_base_url)
+        raw_base = normalize_openai_base_url(base_url or settings.openai_base_url)
+        self.base_url = raw_base
+        self.url_error = ""
+        try:
+            parts = validate_remote_url_sync(
+                raw_base,
+                allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False)),
+            )
+            if parts.scheme != "https" and not bool(getattr(settings, "allow_private_ai_endpoints", False)):
+                raise UnsafeUrl("OpenAI 兼容接口必须使用 HTTPS")
+        except UnsafeUrl as exc:
+            self.base_url = ""
+            self.url_error = str(exc)
         self.api_key = api_key or settings.openai_api_key
         self.name = name or "openai"
         self.model_name = model or getattr(settings, "openai_asr_model", "") or "whisper-1"
@@ -76,7 +107,7 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
         if not self.api_key:
             return False, "未配置密钥，无法使用该在线识别服务"
         if not self.base_url:
-            return False, "未配置接口地址（base URL）"
+            return False, self.url_error or "未配置接口地址（base URL）"
         return True, ""
 
     def _headers(self) -> dict[str, str]:
@@ -213,6 +244,199 @@ def _ffmpeg_path(ffmpeg_bin: str) -> str:
     return path
 
 
+def _resolve_public_ip(host: str, port: int, timeout: float = _DOWNLOAD_DNS_TIMEOUT) -> str:
+    """Resolve *host* once and reject every non-public address."""
+
+    try:
+        literal = ipaddress.ip_address(host)
+        addresses = [literal]  # type: ignore[list-item]
+    except ValueError:
+        future = _DNS_EXECUTOR.submit(
+            socket.getaddrinfo,
+            host,
+            port,
+            type=socket.SOCK_STREAM,
+        )
+        try:
+            infos = future.result(timeout=max(0.1, min(_DOWNLOAD_DNS_TIMEOUT, timeout)))
+        except (FutureTimeout, OSError) as exc:
+            future.cancel()
+            raise UnsafeUrl("无法解析音频地址") from exc
+        addresses = []
+        for info in infos:
+            try:
+                address = ipaddress.ip_address(info[4][0])
+            except ValueError:
+                continue
+            if address not in addresses:
+                addresses.append(address)
+    if not addresses:
+        raise UnsafeUrl("无法解析音频地址")
+    for address in addresses:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if not address.is_global:
+            raise UnsafeUrl("禁止访问本地或保留网络地址")
+    return str(addresses[0])
+
+
+class _PinnedHostTransport(httpx.HTTPTransport):
+    """Connect to a pinned IP while retaining HTTP host/SNI."""
+
+    def __init__(self, host: str, ip: str) -> None:
+        import httpcore
+
+        super().__init__(retries=0, trust_env=False)
+        pinned_host = host
+        pinned_ip = ip
+
+        class _PinnedBackend(httpcore.NetworkBackend):
+            def __init__(self) -> None:
+                self._backend = httpcore.SyncBackend()
+
+            def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                return self._backend.connect_tcp(
+                    pinned_ip if host == pinned_host else host,
+                    port,
+                    timeout,
+                    local_address,
+                    socket_options,
+                )
+
+            def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                return self._backend.connect_unix_socket(path, timeout, socket_options)
+
+        self._pool._network_backend = _PinnedBackend()
+
+
+def _download_client(host: str, ip: str, timeout: float) -> httpx.Client:
+    return httpx.Client(
+        timeout=httpx.Timeout(
+            timeout,
+            connect=min(_DOWNLOAD_CONNECT_TIMEOUT, timeout),
+            read=min(_DOWNLOAD_READ_TIMEOUT, timeout),
+            write=min(_DOWNLOAD_READ_TIMEOUT, timeout),
+            pool=min(_DOWNLOAD_READ_TIMEOUT, timeout),
+        ),
+        follow_redirects=False,
+        trust_env=False,
+        transport=_PinnedHostTransport(host, ip),
+    )
+
+
+def safe_download_to_temp(
+    src: str,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout: float = 900,
+    max_bytes: int = _MAX_AUDIO_DOWNLOAD_BYTES,
+    max_redirects: int = _MAX_AUDIO_REDIRECTS,
+    allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
+) -> Path:
+    """Download a remote audio URL after validating every request hop.
+
+    Each hop gets a fresh client with a transport pinned to the address resolved
+    immediately before that request. This prevents DNS rebinding between URL
+    validation and the actual TCP connection.
+    """
+
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if max_redirects < 0:
+        raise ValueError("max_redirects must be non-negative")
+    timeout = min(max(0.1, float(timeout)), _MAX_AUDIO_DOWNLOAD_SECONDS)
+    max_bytes = min(max_bytes, _MAX_AUDIO_DOWNLOAD_BYTES)
+    max_redirects = min(max_redirects, _MAX_AUDIO_REDIRECTS)
+    deadline = time.monotonic() + timeout
+    current = str(src).strip()
+    request_headers = {str(key): str(value) for key, value in (headers or {}).items()}
+    temp_path: Path | None = None
+    redirects = 0
+
+    try:
+        while True:
+            try:
+                # The resolver below is bounded and supplies the address used by
+                # the transport, so URL validation must not perform an unbounded
+                # second DNS lookup here.
+                parts = validate_remote_url_sync(current, allowed_hosts=allowed_hosts, allow_private=True)
+            except UnsafeUrl:
+                raise
+            if time.monotonic() >= deadline:
+                raise AudioExtractionError("下载音频超时")
+
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                request_host = httpx.URL(current).host
+            except httpx.InvalidURL as exc:
+                raise UnsafeUrl("URL 无效") from exc
+            ip = _resolve_public_ip(
+                request_host,
+                parts.port or (443 if parts.scheme == "https" else 80),
+                timeout=remaining,
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AudioExtractionError("下载音频超时")
+            active_client = _download_client(request_host, ip, remaining)
+            response: httpx.Response | None = None
+            try:
+                request = active_client.build_request("GET", current, headers=request_headers)
+                response = active_client.send(request, stream=True)
+                status = response.status_code
+                if status in _REDIRECT_STATUS_CODES:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise AudioExtractionError("音频服务器重定向缺少目标")
+                    redirects += 1
+                    if redirects > max_redirects:
+                        raise AudioExtractionError("音频服务器重定向次数过多")
+                    current = urljoin(current, location)
+                    continue
+                if status < 200 or status >= 300:
+                    raise AudioExtractionError(f"下载音频失败（HTTP {status}）")
+                content_length = response.headers.get("content-length")
+                if content_length:
+                    try:
+                        announced = int(content_length)
+                    except ValueError as exc:
+                        raise AudioExtractionError("音频服务器返回了无效大小") from exc
+                    if announced < 0 or announced > max_bytes:
+                        raise AudioExtractionError("下载音频超过大小限制")
+
+                suffix = Path(urlsplit(current).path).suffix
+                if len(suffix) > 16 or not suffix[1:].isalnum():
+                    suffix = ".audio"
+                with tempfile.NamedTemporaryFile(prefix="bilidock-asr-", suffix=suffix, delete=False) as handle:
+                    temp_path = Path(handle.name)
+                    total = 0
+                    for chunk in response.iter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                        if time.monotonic() >= deadline:
+                            raise AudioExtractionError("下载音频超时")
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise AudioExtractionError("下载音频超过大小限制")
+                        handle.write(chunk)
+                if total <= 0:
+                    raise AudioExtractionError("下载音频为空")
+                return temp_path
+            except AudioExtractionError:
+                raise
+            except (httpx.HTTPError, OSError, TimeoutError) as exc:
+                raise AudioExtractionError("下载音频失败") from exc
+            finally:
+                if response is not None:
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                active_client.close()
+    except Exception:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        raise
+
+
 def extract_audio(
     src: str | Path,
     dest: Path,
@@ -228,14 +452,13 @@ def extract_audio(
     ffmpeg = _ffmpeg_path(ffmpeg_bin)
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
     source = str(src)
-    if source.startswith(("http://", "https://")):
-        header_lines = ""
-        for key, value in (headers or {}).items():
-            header_lines += f"{key}: {value}\r\n"
-        if header_lines:
-            cmd += ["-headers", header_lines]
-        cmd += ["-user_agent", (headers or {}).get("User-Agent", "Mozilla/5.0")]
-        cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    downloaded: Path | None = None
+    if urlsplit(source).scheme.lower() in {"http", "https"}:
+        try:
+            downloaded = safe_download_to_temp(source, headers=headers, timeout=timeout)
+        except UnsafeUrl as exc:
+            raise AudioExtractionError(str(exc)) from exc
+        source = str(downloaded)
 
     def run(output: Path, codec: str, fmt: str) -> subprocess.CompletedProcess[str]:
         command = [
@@ -257,21 +480,25 @@ def extract_audio(
         return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
 
     try:
-        proc = run(dest, "libmp3lame", "mp3")
-    except subprocess.TimeoutExpired as exc:
-        dest.unlink(missing_ok=True)
-        raise AudioExtractionError("音频提取超时") from exc
-    if proc.returncode != 0 and "libmp3lame" in (proc.stderr or ""):
-        wav = dest.with_suffix(".wav")
-        proc = run(wav, "pcm_s16le", "wav")
-        if proc.returncode == 0 and wav.exists() and wav.stat().st_size > 1024:
-            return wav
-        wav.unlink(missing_ok=True)
-    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size < 1024:
-        dest.unlink(missing_ok=True)
-        detail = (proc.stderr or "")[-800:]
-        raise AudioExtractionError(f"音频提取失败（ffmpeg 返回 {proc.returncode}）：{detail}")
-    return dest
+        try:
+            proc = run(dest, "libmp3lame", "mp3")
+        except subprocess.TimeoutExpired as exc:
+            dest.unlink(missing_ok=True)
+            raise AudioExtractionError("音频提取超时") from exc
+        if proc.returncode != 0 and "libmp3lame" in (proc.stderr or ""):
+            wav = dest.with_suffix(".wav")
+            proc = run(wav, "pcm_s16le", "wav")
+            if proc.returncode == 0 and wav.exists() and wav.stat().st_size > 1024:
+                return wav
+            wav.unlink(missing_ok=True)
+        if proc.returncode != 0 or not dest.exists() or dest.stat().st_size < 1024:
+            dest.unlink(missing_ok=True)
+            detail = (proc.stderr or "")[-800:]
+            raise AudioExtractionError(f"音频提取失败（ffmpeg 返回 {proc.returncode}）：{detail}")
+        return dest
+    finally:
+        if downloaded is not None:
+            downloaded.unlink(missing_ok=True)
 
 
 def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:

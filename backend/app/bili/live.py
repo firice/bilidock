@@ -160,10 +160,10 @@ async def get_room(client: BiliClient, settings: Settings, room_id: int, qn: int
     room = rooms.get(str(room_id)) or (next(iter(rooms.values())) if len(rooms) == 1 else None)
     if not room:
         raise NotFoundError("直播间不存在")
-    item = live_item(room)
+    item = live_item(room, secret=settings.secret_key)
 
     item["description"] = strip_html(room.get("description") or "").replace(" ", " ").strip()
-    item["keyframe"] = img(room.get("keyframe") or "")
+    item["keyframe"] = img(room.get("keyframe") or "", settings.secret_key)
     item["shortId"] = parse_int(room.get("short_id"))
     item["roomId"] = parse_int(room.get("room_id") or room_id)
     item["online"] = parse_int(room.get("online"))

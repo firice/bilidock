@@ -5,16 +5,22 @@ import os
 import re
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
 from ..concurrency import loop_semaphore
+from ..media_token import ALLOWED_MEDIA_HOSTS
+from ..url_security import UnsafeUrl, resolve_public_host, validate_remote_url
+from .client import _pinned_client
 from .errors import BiliError
 
 CACHE_TTL = 1800.0
 _CACHE: dict[str, tuple[float, int]] = {}
 _SEMAPHORE = loop_semaphore(6)
 _RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.I)
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 3
 
 
 def _cache_key(url: str) -> str:
@@ -32,21 +38,69 @@ def cached_size(url: str) -> int:
     return size
 
 
-async def _probe_one(client: httpx.AsyncClient, url: str) -> int:
+async def _probe_one(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_redirects: int = _MAX_REDIRECTS,
+    timeout: float = 8.0,
+) -> int:
     async with _SEMAPHORE.get():
-        try:
-            resp = await client.get(url, headers={"Range": "bytes=0-1"})
-        except httpx.HTTPError, BiliError:
-            return 0
-        if resp.status_code not in (200, 206):
-            return 0
-        header = resp.headers.get("content-range") or ""
-        match = _RANGE_RE.search(header)
-        if match:
-            return int(match.group(1))
-        if resp.status_code == 200 and resp.headers.get("content-length"):
-            return int(resp.headers["content-length"])
-        return 0
+        if max_redirects < 0:
+            raise ValueError("max_redirects must be non-negative")
+        max_redirects = min(int(max_redirects), _MAX_REDIRECTS)
+        current = str(url).strip()
+        redirects = 0
+        while True:
+            # Resolve each hop and use the verified address for the connection.
+            pinned = isinstance(client, httpx.AsyncClient)
+            if pinned:
+                parts, ip = await resolve_public_host(current, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+                request_client = _pinned_client(parts, ip, timeout)
+            else:
+                await validate_remote_url(current, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+                request_client = client
+            response: httpx.Response | None = None
+            try:
+                headers = dict(getattr(client, "headers", {}))
+                headers["Range"] = "bytes=0-1"
+                request = request_client.build_request("GET", current, headers=headers)
+                # This helper is intentionally independent of the authenticated
+                # BiliClient.  Keep it safe even if a custom client supplies a
+                # cookie or browser origin header by accident.
+                for key in list(request.headers):
+                    if key.casefold() in {"cookie", "origin"}:
+                        del request.headers[key]
+                response = await request_client.send(request, stream=True)
+                status = response.status_code
+                if status in _REDIRECT_STATUS_CODES:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise UnsafeUrl("大小探测重定向缺少目标")
+                    redirects += 1
+                    if redirects > max_redirects:
+                        raise UnsafeUrl("大小探测重定向次数过多")
+                    current = urljoin(current, location)
+                    continue
+                if status not in (200, 206):
+                    return 0
+                header = response.headers.get("content-range") or ""
+                match = _RANGE_RE.search(header)
+                if match:
+                    return int(match.group(1))
+                if status == 200 and response.headers.get("content-length"):
+                    try:
+                        return int(response.headers["content-length"])
+                    except ValueError:
+                        return 0
+                return 0
+            except (httpx.HTTPError, BiliError):
+                return 0
+            finally:
+                if response is not None:
+                    await response.aclose()
+                if pinned:
+                    await request_client.aclose()
 
 
 def _enabled() -> bool:
@@ -79,9 +133,15 @@ async def probe(urls: list[str], *, timeout: float = 8.0) -> dict[str, int]:
         ),
     }
     try:
-        async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+            cookies={},
+        ) as client:
             results = await asyncio.gather(
-                *(_probe_one(client, url) for url in wanted.values()), return_exceptions=True
+                *(_probe_one(client, url, timeout=timeout) for url in wanted.values()), return_exceptions=True
             )
     except httpx.HTTPError, BiliError:
         return out

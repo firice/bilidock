@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 from ..config import Settings
 from ..media_token import proxied, subtitle_filename
 from ..store import Store
+from ..url_security import validate_remote_url
 from .client import BiliClient, av2bv, bv2av, dm_img_params, parse_int
 from .errors import BiliError, LoginRequiredError, NotFoundError, RiskControlError, UpstreamError
 from .parsers import (
@@ -244,7 +245,7 @@ async def get_related(client: BiliClient, bvid: str) -> list[dict[str, Any]]:
         payload = await client.get_json(RELATED_URL, params={"bvid": bvid}, what="相关推荐")
     except Exception:
         return []
-    return [video_item_from_archive(item) for item in payload.get("data") or []]
+    return [video_item_from_archive(item, secret=client.settings.secret_key) for item in payload.get("data") or []]
 
 
 async def get_pages(client: BiliClient, bvid: str) -> list[dict[str, Any]]:
@@ -274,7 +275,7 @@ async def get_detail(client: BiliClient, settings: Settings, bvid: str, page: in
         season = {
             "id": parse_int(season_raw.get("id")),
             "title": strip_html(season_raw.get("title")),
-            "cover": img(season_raw.get("cover")),
+            "cover": img(season_raw.get("cover"), settings.secret_key),
             "epCount": parse_int(season_raw.get("ep_count") or season_raw.get("total")),
             "mid": parse_int(season_raw.get("mid") or (data.get("owner") or {}).get("mid")),
         }
@@ -283,11 +284,11 @@ async def get_detail(client: BiliClient, settings: Settings, bvid: str, page: in
             "mid": parse_int(s.get("mid")),
             "name": s.get("name") or "",
             "title": s.get("title") or "",
-            "avatar": img(s.get("face")),
+            "avatar": img(s.get("face"), settings.secret_key),
         }
         for s in data.get("staff") or []
     ]
-    owner = owner_of(data.get("owner"))
+    owner = owner_of(data.get("owner"), secret=settings.secret_key)
     ep_id = bangumi_ep_id(data)
     title = strip_html(data.get("title"))
     if len(pages_raw) > 1 and current.get("part"):
@@ -300,7 +301,7 @@ async def get_detail(client: BiliClient, settings: Settings, bvid: str, page: in
         "title": title,
         "titleMissing": strip_html(data.get("title")).strip() in TITLE_PLACEHOLDERS,
         "originalTitle": strip_html(data.get("title")),
-        "cover": img(data.get("pic")),
+        "cover": img(data.get("pic"), settings.secret_key),
         "desc": data.get("desc") or "",
         "duration": parse_int(current.get("duration") or data.get("duration")),
         "pubdate": parse_int(data.get("pubdate")),
@@ -771,7 +772,7 @@ async def get_videoshot(client: BiliClient, bvid: str) -> dict[str, Any]:
     except Exception:
         return {}
     data = payload.get("data") or {}
-    images = [img(u) for u in data.get("image") or []]
+    images = [img(u, client.settings.secret_key) for u in data.get("image") or []]
     index = [parse_int(i) for i in data.get("index") or []]
     if not images or not index:
         return {}
@@ -877,8 +878,9 @@ async def get_sponsor_segments(
             if not server_categories:
                 continue
             try:
+                await validate_remote_url(endpoint)
                 payload = await asyncio.wait_for(
-                    client.get_json(
+                    client.get_external_json(
                         endpoint,
                         params={
                             "videoID": bvid,

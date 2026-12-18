@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ class FakeClient:
         self.calls: list[dict[str, Any]] = []
         self.logged_in = True
         self.user_cookies = {"DedeUserID": mid}
+        self.settings = SimpleNamespace(secret_key="unit-test-secret", user_agent="test-agent")
 
     async def get_json(self, url: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append({"url": url, **kwargs})

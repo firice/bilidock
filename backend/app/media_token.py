@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
+
+from .url_security import UnsafeUrl, split_safe_url
 
 ALLOWED_MEDIA_HOSTS = (
     "bilivideo.com",
@@ -34,13 +36,10 @@ def sign(secret: str, value: str) -> str:
 
 def is_allowed(url: str) -> bool:
     try:
-        parsed = urlparse(url)
-    except ValueError:
+        split_safe_url(url, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+    except UnsafeUrl:
         return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    host = (parsed.hostname or "").lower()
-    return any(host == h or host.endswith("." + h) for h in ALLOWED_MEDIA_HOSTS)
+    return True
 
 
 def proxied(url: str, secret: str, *, endpoint: str = "/media") -> str:
@@ -52,10 +51,15 @@ def proxied(url: str, secret: str, *, endpoint: str = "/media") -> str:
     return f"{endpoint}?u={token}&sig={sig}"
 
 
-def image_proxied(url: str) -> str:
+def image_proxied(url: str, secret: str = "") -> str:
     if not url:
         return ""
-    return "/img?u=" + _b64(url.encode("utf-8"))
+    # Keep the helper's historical optional argument for callers that have not
+    # migrated yet, but never emit an unsigned image proxy URL.
+    if not secret:
+        return ""
+    token = _b64(url.encode("utf-8"))
+    return f"/img?u={token}&sig={sign(secret, url)}"
 
 
 def verify(secret: str, url: str, sig: str) -> bool:

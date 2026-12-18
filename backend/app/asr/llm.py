@@ -9,8 +9,9 @@ from typing import Any
 
 import httpx
 
+from ..url_security import UnsafeUrl, validate_remote_url
 from .formats import Segment
-from .urls import normalize_openai_base_url
+from .urls import normalize_openai_base_url, validate_openai_base_url
 
 ProgressCallback = Callable[[float, str], None]
 ModelCallback = Callable[[str], None]
@@ -120,7 +121,8 @@ def _models_from_payload(payload: Any, *, only_translated: bool = True) -> list[
 async def list_index_models(settings, *, force: bool = False) -> dict[str, Any]:
 
     now = time.time()
-    if not force and _MODEL_CACHE["models"] and now - float(_MODEL_CACHE["stamp"] or 0) < INDEX_MODEL_TTL:
+    cache_identity = (_base_of(settings), str(getattr(settings, "translate_api_key", "") or ""))
+    if not force and _MODEL_CACHE.get("identity") == cache_identity and _MODEL_CACHE["models"] and now - float(_MODEL_CACHE["stamp"] or 0) < INDEX_MODEL_TTL:
         return {
             "models": _MODEL_CACHE["models"],
             "live": _MODEL_CACHE["live"],
@@ -131,14 +133,15 @@ async def list_index_models(settings, *, force: bool = False) -> dict[str, Any]:
     if settings.translate_api_key:
         headers["Authorization"] = f"Bearer {settings.translate_api_key}"
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0)) as client:
+        await validate_remote_url(url)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=False) as client:
             resp = await client.get(url, headers=headers)
         if resp.status_code >= 400:
             raise LlmError(f"HTTP {resp.status_code}")
         models = _models_from_payload(resp.json())
         if not models:
             raise LlmError("模型列表为空")
-        _MODEL_CACHE.update({"stamp": now, "models": models, "live": True, "error": ""})
+        _MODEL_CACHE.update({"stamp": now, "identity": cache_identity, "models": models, "live": True, "error": ""})
     except Exception as exc:
         _MODEL_CACHE["error"] = str(exc)
         _MODEL_CACHE["live"] = False
@@ -163,6 +166,12 @@ async def list_openai_models(
     base = normalize_openai_base_url(base_url if base_url is not None else getattr(settings, "openai_base_url", ""))
     if not base:
         return {"models": [], "live": False, "error": "未配置 OpenAI 兼容接口地址"}
+    try:
+        base = await validate_openai_base_url(
+            base, allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False))
+        )
+    except UnsafeUrl as exc:
+        return {"models": [], "live": False, "error": str(exc)}
     token = str(api_key if api_key is not None else getattr(settings, "openai_api_key", "") or "").strip()
     cache_key = (base, hashlib.sha256(token.encode("utf-8")).hexdigest())
     now = time.time()
@@ -174,7 +183,7 @@ async def list_openai_models(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=False) as client:
             resp = await client.get(url, headers=headers)
         if resp.status_code == 401:
             raise LlmError("OpenAI 兼容服务鉴权失败：API Key 无效")
@@ -238,6 +247,12 @@ async def index_chat(
 ) -> tuple[str, str]:
 
     base = _base_of(settings)
+    try:
+        base = await validate_openai_base_url(
+            base, allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False))
+        )
+    except UnsafeUrl as exc:
+        raise LlmError(str(exc)) from exc
     chosen = model or (settings.translate_model if prefer_translation_model else "")
     if not chosen:
         listing = await list_index_models(settings)
@@ -255,7 +270,8 @@ async def index_chat(
         headers["Authorization"] = f"Bearer {settings.translate_api_key}"
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(float(settings.translate_timeout or 120.0), connect=15.0)
+            timeout=httpx.Timeout(float(settings.translate_timeout or 120.0), connect=15.0),
+            follow_redirects=False,
         ) as client:
             resp = await client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as exc:
@@ -314,8 +330,8 @@ async def chat(
     translate_key = str(getattr(settings, "translate_api_key", "") or "").strip()
     # Summary and chat requests use the dedicated OpenAI-compatible settings.
     # Translation keeps its own gateway when the translate provider is OpenAI.
-    use_translate_openai = use_translation_config or (provider == "openai" and not openai_key)
-    api_key = (translate_key or openai_key) if use_translate_openai else openai_key
+    use_translate_openai = use_translation_config
+    api_key = translate_key if use_translate_openai else openai_key
     if provider == "bilibili" and not openai_key and not use_translation_config:
         system = "\n".join(m["content"] for m in messages if m.get("role") == "system")
         user = "\n".join(m["content"] for m in messages if m.get("role") != "system")
@@ -330,14 +346,18 @@ async def chat(
         if on_model and used_model:
             on_model(used_model)
         return content
-    if not api_key:
-        raise LlmError("未配置 LLM API Key，无法使用翻译/摘要功能")
     raw_base = (
         (settings.translate_api_base or settings.openai_base_url) if use_translate_openai else settings.openai_base_url
     )
     base = normalize_openai_base_url(raw_base)
     if not base:
         raise LlmError("未配置 OpenAI 兼容接口地址")
+    try:
+        base = await validate_openai_base_url(
+            base, allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False))
+        )
+    except UnsafeUrl as exc:
+        raise LlmError(str(exc)) from exc
     url = base.rstrip("/") + "/chat/completions"
     chosen_model = model or (settings.translate_model if use_translate_openai else settings.openai_chat_model)
     payload: dict[str, Any] = {
@@ -352,10 +372,13 @@ async def chat(
         on_model(chosen_model)
     try:
         timeout = settings.translate_timeout if use_translate_openai else settings.openai_timeout
-        async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout), connect=20.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout), connect=20.0), follow_redirects=False) as client:
+            headers = {"User-Agent": "BiliDock/1.1 (+https://github.com/)"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
             resp = await client.post(
                 url,
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers=headers,
                 json=payload,
             )
     except httpx.HTTPError as exc:
@@ -464,6 +487,7 @@ async def translate_segments(
                         "auto",
                         target_lang,
                         api_base=settings.translate_api_base,
+                        allow_private=bool(getattr(settings, "allow_private_ai_endpoints", False)),
                         timeout=provider_timeout,
                     )
                 if on_model and result is not None:

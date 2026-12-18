@@ -2,7 +2,7 @@
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { api, isAborted } from '../api'
+import { api, initializeAuth, isAborted } from '../api'
 import { PROVIDER_LABELS, store, toast, upsertAsrJob } from '../store'
 import { formatDuration } from '../utils/format'
 
@@ -137,11 +137,12 @@ function closeSource() {
   }
 }
 
-function connect(jobId) {
+async function connect(jobId) {
   closeSource()
   if (typeof EventSource === 'undefined') return poll(jobId)
   try {
-    source = new EventSource(api.asrEventsUrl(jobId))
+    await initializeAuth()
+    source = new EventSource(api.asrEventsUrl(jobId), { withCredentials: true })
     source.addEventListener('progress', (event) => {
       try {
         const data = JSON.parse(event.data)

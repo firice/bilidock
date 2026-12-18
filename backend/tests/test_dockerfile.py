@@ -91,10 +91,12 @@ def test_compose_exposes_the_host_port():
     ports = service["ports"]
     assert ports, "compose 必须映射端口"
     mapping = ports[0] if isinstance(ports, list) else ports
-    assert ":8080" in mapping, f"容器端口应为 8080: {mapping}"
+    assert mapping == "127.0.0.1:${BILIDOCK_HOST_PORT:-3090}:8080"
     assert service["image"]
     assert service["volumes"] == ["./data:${BILIDOCK_DATA_DIR:-/data}"]
     assert service["healthcheck"]["test"][-1].endswith("/api/health")
+    assert service["environment"]["BILIDOCK_AUTH_DISABLED"] == "${BILIDOCK_AUTH_DISABLED:-false}"
+    assert service["environment"]["BILIDOCK_APP_TOKEN"] == "${BILIDOCK_APP_TOKEN:-}"
     for key in (
         "BILIDOCK_ASR_LANGUAGE",
         "BILIDOCK_ASR_WORKERS",
@@ -151,3 +153,11 @@ def test_default_cross_origin_policy_is_restricted():
     assert settings.trust_proxy_headers is False
     main = (ROOT / "backend" / "app" / "main.py").read_text()
     assert 'allow_origins=origins or ["*"]' not in main
+
+
+def test_auth_is_enabled_in_docker_examples():
+    env_example = (ROOT / ".env.example").read_text()
+    readme = (ROOT / "README.md").read_text()
+    assert "BILIDOCK_AUTH_DISABLED=false" in env_example
+    assert "BILIDOCK_AUTH_DISABLED` | `false`" in readme
+    assert "API 认证默认开启" in readme

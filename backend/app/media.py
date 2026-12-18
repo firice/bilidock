@@ -10,6 +10,7 @@ from fastapi.responses import Response, StreamingResponse
 from .bili.client import BiliClient
 from .config import Settings
 from .media_token import decode, is_allowed, verify
+from .url_security import UnsafeUrl
 
 router = APIRouter(tags=["media"])
 
@@ -23,6 +24,39 @@ def _client(request: Request) -> BiliClient:
 
 def _settings(request: Request) -> Settings:
     return request.app.state.settings
+
+
+async def _open_media(
+    client: BiliClient,
+    url: str,
+    *,
+    range_header: str | None = None,
+    max_redirects: int | None = None,
+) -> httpx.Response:
+    """Fetch media with each redirect independently resolved and IP-pinned."""
+
+    current = url
+    if max_redirects is None:
+        max_redirects = getattr(client.settings, "media_proxy_max_redirects", 3)
+    max_redirects = max(0, min(int(max_redirects), 10))
+    visited: set[str] = set()
+    redirects = 0
+    while True:
+        canonical = urlparse(current)._replace(fragment="").geturl()
+        if canonical in visited:
+            raise UnsafeUrl("上游重定向检测到循环")
+        visited.add(canonical)
+        response = await client.open_media_pinned(current, range_header)
+        if response.status_code not in {301, 302, 303, 307, 308}:
+            return response
+        location = response.headers.get("location")
+        await response.aclose()
+        if not location:
+            raise UnsafeUrl("上游重定向缺少目标")
+        redirects += 1
+        if redirects > max_redirects:
+            raise UnsafeUrl("上游重定向次数过多")
+        current = urljoin(current, location)
 
 
 def _validate(url: str, sig: str, secret: str) -> None:
@@ -42,7 +76,11 @@ async def media_proxy(request: Request, u: str = Query(...), sig: str = Query(..
     client = _client(request)
     range_header = request.headers.get("range")
     try:
-        upstream = await client.open_media(url, range_header)
+        upstream = await _open_media(
+            client, url, range_header=range_header, max_redirects=settings.media_proxy_max_redirects
+        )
+    except UnsafeUrl as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_host", "message": str(exc)}) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=502, detail={"code": "upstream", "message": f"上游媒体请求失败: {exc}"}
@@ -96,9 +134,11 @@ async def hls_proxy(request: Request, u: str = Query(...), sig: str = Query(...)
     client = _client(request)
     upstream = None
     try:
-        upstream = await client.open_media(url)
+        upstream = await _open_media(client, url, max_redirects=settings.media_proxy_max_redirects)
         raw = await upstream.aread()
         status = upstream.status_code
+    except UnsafeUrl as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_host", "message": str(exc)}) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=502, detail={"code": "upstream", "message": f"上游播放列表请求失败: {exc}"}
@@ -140,26 +180,29 @@ async def hls_proxy(request: Request, u: str = Query(...), sig: str = Query(...)
 
 
 @router.get("/img")
-async def image_proxy(request: Request, u: str = Query(...)):
-    _settings(request)
+async def image_proxy(request: Request, u: str = Query(...), sig: str = Query(...)):
+    settings = _settings(request)
     try:
         url = decode(u)
     except ValueError:
         raise HTTPException(status_code=400, detail={"code": "bad_token", "message": "图片链接无效"}) from None
-    if not is_allowed(url):
-        raise HTTPException(status_code=400, detail={"code": "bad_host", "message": "不支持代理该图片域名"})
+    _validate(url, sig, settings.secret_key)
     client = _client(request)
     try:
-        resp = await client._http.get(
-            url,
-            headers={"User-Agent": client.settings.user_agent, "Referer": "https://www.bilibili.com/"},
-        )
+        resp = await _open_media(client, url, max_redirects=settings.media_proxy_max_redirects)
+    except UnsafeUrl as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_host", "message": str(exc)}) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail={"code": "upstream", "message": str(exc)}) from exc
     if resp.status_code != 200:
+        await resp.aclose()
         raise HTTPException(status_code=resp.status_code, detail={"code": "upstream", "message": "图片获取失败"})
-    return Response(
-        content=resp.content,
-        media_type=resp.headers.get("content-type", "image/jpeg"),
-        headers={"cache-control": "public, max-age=86400"},
-    )
+    content_type = resp.headers.get("content-type", "").split(";", 1)[0].lower()
+    if not content_type.startswith("image/") or content_type == "image/svg+xml":
+        await resp.aclose()
+        raise HTTPException(status_code=415, detail={"code": "bad_content_type", "message": "上游不是安全的图片类型"})
+    try:
+        content = await resp.aread()
+    finally:
+        await resp.aclose()
+    return Response(content=content, media_type=content_type, headers={"cache-control": "public, max-age=86400"})

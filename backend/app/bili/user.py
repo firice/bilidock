@@ -31,7 +31,9 @@ def app_sign(params: dict[str, Any]) -> str:
     return hashlib.md5((query + APP_SEC).encode("utf-8")).hexdigest()
 
 
-def parse_app_item(item: dict[str, Any], owner: dict[str, Any] | None = None) -> dict[str, Any]:
+def parse_app_item(
+    item: dict[str, Any], owner: dict[str, Any] | None = None, *, secret: str = ""
+) -> dict[str, Any]:
     goto = item.get("goto") or ""
     aid = parse_int(item.get("param")) if goto == "av" else parse_int(item.get("aid") or item.get("param"))
     return video_item_from_archive(
@@ -49,6 +51,7 @@ def parse_app_item(item: dict[str, Any], owner: dict[str, Any] | None = None) ->
             },
         },
         owner=owner,
+        secret=secret,
     )
 
 
@@ -74,7 +77,7 @@ async def get_profile(client: BiliClient, mid: int) -> dict[str, Any]:
                 "roomId": parse_int(live_data.get("room_id")),
                 "liveStatus": parse_int(live_data.get("live_status")),
                 "title": live_data.get("title") or "",
-                "cover": img(live_data.get("cover_from_user") or live_data.get("cover")),
+                "cover": img(live_data.get("cover_from_user") or live_data.get("cover"), client.settings.secret_key),
                 "online": parse_int(live_data.get("online")),
                 "area": live_data.get("area_name") or "",
             }
@@ -85,8 +88,8 @@ async def get_profile(client: BiliClient, mid: int) -> dict[str, Any]:
     return {
         "mid": parse_int(card.get("mid")),
         "name": card.get("name") or "",
-        "avatar": img(card.get("face")),
-        "banner": img(space.get("l_img") or space.get("s_img")),
+        "avatar": img(card.get("face"), client.settings.secret_key),
+        "banner": img(space.get("l_img") or space.get("s_img"), client.settings.secret_key),
         "sign": card.get("sign") or "",
         "fans": parse_int(card.get("fans") or data.get("follower")),
         "following": parse_int(data.get("following") or card.get("attention")),
@@ -121,7 +124,7 @@ async def _videos_app(client: BiliClient, mid: int, order: str, last_aid: int = 
     data = payload.get("data") or {}
     raw_items = data.get("item") or []
     owner = {"mid": mid, "name": "", "face": ""}
-    items = [parse_app_item(item, owner) for item in raw_items]
+    items = [parse_app_item(item, owner, secret=client.settings.secret_key) for item in raw_items]
     has_next = data.get("has_next")
     next_aid = 0
     for raw_item, parsed_item in reversed(list(zip(raw_items, items, strict=False))):
@@ -153,7 +156,7 @@ async def _videos_search(
     data = payload.get("data") or {}
     archives = data.get("archives") or []
     owner = {"mid": mid, "name": profile.get("name", ""), "face": profile.get("avatar", "")}
-    items = [video_item_from_archive(a, owner=owner) for a in archives]
+    items = [video_item_from_archive(a, owner=owner, secret=client.settings.secret_key) for a in archives]
     page_info = data.get("page") or {}
     total = parse_int(page_info.get("total"))
     page_size = parse_int(page_info.get("size"), 20) or 20
@@ -209,7 +212,7 @@ async def get_videos(
         vlist = (response_data.get("list") or {}).get("vlist") or []
         page_info = response_data.get("page") or {}
         owner = {"mid": mid, "name": (profile or {}).get("name", ""), "face": (profile or {}).get("avatar", "")}
-        items = [video_item_from_archive(v, owner=owner) for v in vlist]
+        items = [video_item_from_archive(v, owner=owner, secret=client.settings.secret_key) for v in vlist]
         total = parse_int(page_info.get("count") or page_info.get("total"))
         page_size = parse_int(page_info.get("ps") or page_info.get("page_size"), 25) or 25
         current_page = parse_int(page_info.get("pn") or page_info.get("page"), page) or page
@@ -264,10 +267,13 @@ async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
                 "id": parse_int(meta.get("season_id")),
                 "mid": mid,
                 "title": meta.get("name") or "",
-                "cover": img(meta.get("cover")),
+                "cover": img(meta.get("cover"), client.settings.secret_key),
                 "count": parse_int(meta.get("total")),
                 "desc": meta.get("description") or "",
-                "items": [video_item_from_archive(a) for a in season.get("archives") or []],
+                "items": [
+                    video_item_from_archive(a, secret=client.settings.secret_key)
+                    for a in season.get("archives") or []
+                ],
             }
         )
     for series in series_items:
@@ -278,10 +284,13 @@ async def get_collections(client: BiliClient, mid: int) -> dict[str, Any]:
                 "id": parse_int(meta.get("series_id")),
                 "mid": mid,
                 "title": meta.get("name") or "",
-                "cover": img(meta.get("cover")),
+                "cover": img(meta.get("cover"), client.settings.secret_key),
                 "count": parse_int(meta.get("total")),
                 "desc": meta.get("description") or "",
-                "items": [video_item_from_archive(a) for a in series.get("archives") or []],
+                "items": [
+                    video_item_from_archive(a, secret=client.settings.secret_key)
+                    for a in series.get("archives") or []
+                ],
             }
         )
     return {"items": out}

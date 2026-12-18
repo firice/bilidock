@@ -10,7 +10,7 @@ from .parsers import img, strip_html
 SEASON_URL = "https://api.bilibili.com/pgc/view/web/season"
 
 
-def _episode(ep: dict[str, Any]) -> dict[str, Any]:
+def _episode(ep: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     ep_id = parse_int(ep.get("ep_id") or ep.get("id"))
     return {
         "epId": ep_id,
@@ -20,7 +20,7 @@ def _episode(ep: dict[str, Any]) -> dict[str, Any]:
         "cid": parse_int(ep.get("cid")),
         "title": ep.get("title") or "",
         "longTitle": strip_html(ep.get("long_title") or ep.get("share_copy") or ""),
-        "cover": img(ep.get("cover")),
+        "cover": img(ep.get("cover"), secret),
         "duration": parse_int(ep.get("duration")) // 1000
         if parse_int(ep.get("duration")) > 10000
         else parse_int(ep.get("duration")),
@@ -42,10 +42,10 @@ async def get_season(client: BiliClient, season_id: int | None = None, ep_id: in
     result = payload.get("result") or {}
     if not result:
         raise NotFoundError("番剧不存在")
-    episodes = [_episode(e) for e in result.get("episodes") or []]
+    episodes = [_episode(e, secret=client.settings.secret_key) for e in result.get("episodes") or []]
     for section in result.get("section") or []:
         for ep in section.get("episodes") or []:
-            item = _episode(ep)
+            item = _episode(ep, secret=client.settings.secret_key)
             item["section"] = section.get("title") or "其他"
             episodes.append(item)
     current_ep = None
@@ -61,7 +61,7 @@ async def get_season(client: BiliClient, season_id: int | None = None, ep_id: in
     return {
         "seasonId": parse_int(result.get("season_id") or season_id),
         "title": strip_html(result.get("title")),
-        "cover": img(result.get("cover")),
+        "cover": img(result.get("cover"), client.settings.secret_key),
         "desc": result.get("evaluate") or "",
         "subtitle": result.get("subtitle") or "",
         "score": float(rating.get("score") or 0),
@@ -82,12 +82,12 @@ async def get_season(client: BiliClient, season_id: int | None = None, ep_id: in
         "newEp": new_ep.get("desc") or "",
         "episodes": episodes,
         "currentEp": current_ep,
-        "upInfo": {"mid": parse_int(up.get("mid")), "name": up.get("uname") or "", "avatar": img(up.get("avatar"))},
+        "upInfo": {"mid": parse_int(up.get("mid")), "name": up.get("uname") or "", "avatar": img(up.get("avatar"), client.settings.secret_key)},
         "seasons": [
             {
                 "seasonId": parse_int(s.get("season_id")),
                 "title": s.get("title") or "",
-                "cover": img(s.get("cover")),
+                "cover": img(s.get("cover"), client.settings.secret_key),
             }
             for s in result.get("seasons") or []
         ],
@@ -107,14 +107,14 @@ def _clock(ts: int) -> str:
         return ""
 
 
-def _timeline_episode(item: dict[str, Any]) -> dict[str, Any]:
+def _timeline_episode(item: dict[str, Any], *, secret: str = "") -> dict[str, Any]:
     season_id = parse_int(item.get("season_id"))
     ep_id = parse_int(item.get("episode_id") or item.get("ep_id"))
     return {
         "seasonId": season_id,
         "epId": ep_id,
         "title": strip_html(item.get("title") or ""),
-        "cover": img(item.get("cover") or ""),
+        "cover": img(item.get("cover") or "", secret),
         "pubIndex": (item.get("pub_index") or "").strip(),
         "pubTime": _clock(parse_int(item.get("pub_ts"))),
         "pubTs": parse_int(item.get("pub_ts")),
@@ -135,7 +135,11 @@ async def get_timeline(client: BiliClient, before: int = 0, after: int = 3, type
     for entry in payload.get("result") or []:
         if not isinstance(entry, dict):
             continue
-        episodes = [_timeline_episode(item) for item in entry.get("episodes") or [] if isinstance(item, dict)]
+        episodes = [
+            _timeline_episode(item, secret=client.settings.secret_key)
+            for item in entry.get("episodes") or []
+            if isinstance(item, dict)
+        ]
         days.append(
             {
                 "date": entry.get("date") or "",

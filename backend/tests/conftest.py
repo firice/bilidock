@@ -17,6 +17,7 @@ from app.config import Settings
 from app.downloads import Downloads
 from app.jobs import JobManager
 from app.main import create_app
+from app.media_token import image_proxied
 from app.store import Store
 
 
@@ -32,7 +33,12 @@ class FakeBili:
     async def account_info(self) -> dict[str, Any]:
         if not self.logged_in:
             return {"loggedIn": False}
-        return {"loggedIn": True, "mid": 42, "name": "tester", "avatar": "/img?u=x"}
+        return {
+            "loggedIn": True,
+            "mid": 42,
+            "name": "tester",
+            "avatar": image_proxied("https://i0.hdslb.com/tester.jpg", self.settings.secret_key),
+        }
 
     def set_user_cookies(self, cookies: dict[str, str]) -> None:
         self.user_cookies = dict(cookies)
@@ -48,7 +54,12 @@ class FakeBili:
 
 @pytest.fixture()
 def settings(tmp_path: Path) -> Settings:
-    settings = Settings(data_dir=tmp_path / "data", secret_key="unit-test-secret", asr_provider="none")
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        secret_key="unit-test-secret",
+        asr_provider="none",
+        auth_disabled=True,
+    )
     settings.ensure_dirs()
     return settings
 

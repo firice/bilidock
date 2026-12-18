@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import socket
+import subprocess
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
+from app.asr import engine as asr_engine
 from app.asr import llm
-from app.asr.engine import AudioExtractionError, _ffmpeg_path, _split_audio, create_transcriber
+from app.asr.engine import (
+    AudioExtractionError,
+    _ffmpeg_path,
+    _split_audio,
+    create_transcriber,
+    extract_audio,
+    safe_download_to_temp,
+)
 from app.asr.formats import Segment, clip, merge_short, parse_srt, shift, to_srt, to_txt
 from app.downloads import Downloads, _stream_output_args, safe_filename
 from app.jobs import JobContext, JobManager
@@ -244,6 +255,121 @@ class TestAsrFormats:
 
 
 class TestAsrHelpers:
+    def test_safe_download_validates_redirects_and_closes_responses(self, monkeypatch):
+        responses = {
+            "https://media.example/start": (302, {"location": "/audio.mp3"}, b""),
+            "https://media.example/audio.mp3": (200, {"content-length": "6"}, b"audio!"),
+        }
+        closed: list[bool] = []
+        seen_headers: list[httpx.Headers] = []
+
+        class FakeResponse:
+            def __init__(self, status, headers, body):
+                self.status_code = status
+                self.headers = headers
+                self.body = body
+
+            def iter_bytes(self, chunk_size):
+                for start in range(0, len(self.body), chunk_size):
+                    yield self.body[start : start + chunk_size]
+
+            def close(self):
+                closed.append(True)
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                request = httpx.Request(method, url, headers=headers or {})
+                seen_headers.append(request.headers)
+                return request
+
+            def send(self, request, stream=False):
+                status, headers, body = responses[str(request.url)]
+                return FakeResponse(status, headers, body)
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *args, **kwargs: "203.0.113.9")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *args, **kwargs: FakeClient())
+        path = safe_download_to_temp(
+            "https://media.example/start",
+            headers={"Referer": "https://www.bilibili.com/", "User-Agent": "test"},
+            allowed_hosts=("media.example",),
+            max_bytes=10,
+        )
+        try:
+            assert path.read_bytes() == b"audio!"
+            assert len(closed) == 2
+            assert all(item["referer"] == "https://www.bilibili.com/" for item in seen_headers)
+            assert all(item["user-agent"] == "test" for item in seen_headers)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_safe_download_rejects_oversized_response_and_cleans_temp(self, monkeypatch):
+        closed: list[bool] = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {}
+
+            def iter_bytes(self, chunk_size):
+                yield b"0123456789a"
+
+            def close(self):
+                closed.append(True)
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *args, **kwargs: "203.0.113.9")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *args, **kwargs: FakeClient())
+        with pytest.raises(AudioExtractionError, match="大小限制"):
+            safe_download_to_temp(
+                "https://media.example/audio.mp3",
+                allowed_hosts=("media.example",),
+                max_bytes=10,
+            )
+        assert closed == [True]
+
+    def test_safe_download_rejects_dns_rebinding_to_private_address(self, monkeypatch):
+        monkeypatch.setattr(
+            asr_engine.socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.8", port))
+            ],
+        )
+        with pytest.raises(ValueError, match="本地或保留"):
+            asr_engine._resolve_public_ip("media.example", 443, timeout=1)
+
+    def test_extract_audio_never_passes_remote_url_to_ffmpeg(self, monkeypatch, tmp_path):
+        source_url = "https://media.example/audio.mp3"
+        downloaded = tmp_path / "download.mp3"
+        downloaded.write_bytes(b"input")
+        commands = []
+
+        monkeypatch.setattr(asr_engine, "safe_download_to_temp", lambda *args, **kwargs: downloaded)
+        monkeypatch.setattr(asr_engine, "_ffmpeg_path", lambda value: "ffmpeg")
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            Path(command[-1]).write_bytes(b"a" * 2048)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        monkeypatch.setattr(asr_engine.subprocess, "run", fake_run)
+        output = extract_audio(source_url, tmp_path / "output.mp3")
+        assert output.exists()
+        assert source_url not in commands[0]
+        assert str(downloaded) in commands[0]
+        assert not downloaded.exists()
+
     def test_split_audio_requires_ffmpeg(self, tmp_path):
         with pytest.raises(AudioExtractionError):
             _split_audio(tmp_path / "missing.mp3", tmp_path, "definitely-not-ffmpeg", 600)

@@ -1,5 +1,10 @@
 
 const DEFAULT_TIMEOUT = 15000
+const CSRF_HEADER = 'X-CSRF-Token'
+const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+let csrfToken = ''
+let authBootstrapPromise = null
 
 export class ApiError extends Error {
   constructor(message, { code = 'error', status = 0, data = null } = {}) {
@@ -13,6 +18,53 @@ export class ApiError extends Error {
 
 export function isAborted(err) {
   return Boolean(err) && (err.name === 'AbortError' || err.code === 'aborted')
+}
+
+function apiErrorFromResponse(res, data) {
+  const info = data && data.error ? data.error : {}
+  const fallback = res.status === 401 ? '需要登录后才能访问' : '请求失败（HTTP ' + res.status + '）'
+  return new ApiError(info.message || fallback, {
+    code: info.code || 'http_error',
+    status: res.status,
+    data
+  })
+}
+
+export async function initializeAuth({ refresh = false } = {}) {
+  if (csrfToken && !refresh) return { authenticated: true, csrfToken }
+  if (authBootstrapPromise) return authBootstrapPromise
+
+  authBootstrapPromise = (async () => {
+    const res = await fetch('/api/auth/bootstrap', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' }
+    })
+    let data = null
+    try {
+      data = await res.json()
+    } catch {
+      data = null
+    }
+    if (!res.ok) throw apiErrorFromResponse(res, data)
+    const nextToken = String((data && data.csrfToken) || '')
+    if (!nextToken) {
+      throw new ApiError('应用认证初始化失败：未收到 CSRF 令牌', { code: 'auth_bootstrap' })
+    }
+    csrfToken = nextToken
+    return data
+  })()
+
+  try {
+    return await authBootstrapPromise
+  } finally {
+    authBootstrapPromise = null
+  }
+}
+
+export function currentCsrfToken() {
+  return csrfToken
 }
 
 function buildQuery(params) {
@@ -36,6 +88,9 @@ export async function request(path, options = {}) {
     headers = {},
     raw = false
   } = options
+  const methodUpper = String(method || 'GET').toUpperCase()
+  const needsAuth = path.startsWith('/api/') && !['/api/health', '/api/auth/bootstrap'].includes(path)
+  if (needsAuth) await initializeAuth()
 
   const controller = new AbortController()
   let timedOut = false
@@ -58,6 +113,9 @@ export async function request(path, options = {}) {
     credentials: 'same-origin',
     signal: controller.signal
   }
+  if (needsAuth && UNSAFE_METHODS.has(methodUpper)) {
+    init.headers[CSRF_HEADER] = csrfToken
+  }
   if (body !== undefined && body !== null) {
     if (body instanceof FormData) {
       init.body = body
@@ -73,16 +131,10 @@ export async function request(path, options = {}) {
       let data = null
       try {
         data = await res.json()
-      } catch {
-        data = null
-      }
-      const info = data && data.error ? data.error : {}
-      const fallback = res.status === 401 ? '需要登录后才能访问' : `请求失败（HTTP ${res.status}）`
-      throw new ApiError(info.message || fallback, {
-        code: info.code || 'http_error',
-        status: res.status,
-        data
-      })
+    } catch {
+      data = null
+    }
+      throw apiErrorFromResponse(res, data)
     }
     if (raw) return res
     const contentType = res.headers.get('content-type') || ''
@@ -114,6 +166,7 @@ const del = (path, params, options) => request(path, { ...options, method: 'DELE
 const enc = encodeURIComponent
 
 export const api = {
+  initializeAuth,
 
   health: (options) => get('/api/health', null, options),
   getSettings: (options) => get('/api/settings', null, options),

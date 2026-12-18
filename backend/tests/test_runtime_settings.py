@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 
 import httpx
 import pytest
@@ -316,8 +317,13 @@ async def test_create_job_uses_saved_provider(api: httpx.AsyncClient, app):
     assert stub.payloads and stub.payloads[-1]["cid"] == 7
 
 
-async def test_create_url_job_validates_source(api: httpx.AsyncClient, app):
+async def test_create_url_job_validates_source(api: httpx.AsyncClient, app, monkeypatch):
     stub = _StubAsr()
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     app.state.asr = stub
     await api.post("/api/settings/asr", json={"provider": "xfyun"})
     accepted = await api.post(
