@@ -9,7 +9,7 @@ BiliDock 的完整 OpenAPI 文档由运行中的 FastAPI 自动生成：
 
 本文列出 AI 转写常用接口。接口地址默认是 `http://127.0.0.1:3090`，响应为 JSON；错误通常使用 HTTP 4xx/5xx 和 `detail` 或 `error` 字段。
 
-API 认证默认开启。浏览器会自动完成会话初始化；外部客户端应先请求 `GET /api/auth/bootstrap` 获取 CSRF Cookie 和令牌，再用 `X-BiliDock-App-Token` 携带数据目录中的 `app.token`、用 `X-CSRF-Token` 携带该令牌请求 `POST /api/auth/session`，之后复用返回的会话 Cookie 和 CSRF 令牌访问其他接口。
+API 认证默认开启。浏览器会自动完成会话初始化；可信的 Agent/REST 客户端可在每个请求中用 `X-BiliDock-App-Token` 携带数据目录中的 `app.token`，无需浏览器 Cookie 或 CSRF 令牌。需要使用会话模式时，先请求 `GET /api/auth/bootstrap` 获取 CSRF Cookie 和令牌，再用应用令牌和 `X-CSRF-Token` 请求 `POST /api/auth/session`，之后复用返回的会话 Cookie 和 CSRF 令牌访问其他接口。签名后的 `/img`、`/media`、`/media/hls` 和 `/api/cast/...` 只依靠 URL 签名，供图片、播放器和外部投屏设备直接访问。
 
 ## 任务流程
 

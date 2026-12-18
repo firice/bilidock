@@ -137,6 +137,7 @@ async def hls_proxy(request: Request, u: str = Query(...), sig: str = Query(...)
         upstream = await _open_media(client, url, max_redirects=settings.media_proxy_max_redirects)
         raw = await upstream.aread()
         status = upstream.status_code
+        base = str(upstream.url)
     except UnsafeUrl as exc:
         raise HTTPException(status_code=400, detail={"code": "bad_host", "message": str(exc)}) from exc
     except httpx.HTTPError as exc:
@@ -151,7 +152,6 @@ async def hls_proxy(request: Request, u: str = Query(...), sig: str = Query(...)
     if status not in (200, 206):
         raise HTTPException(status_code=status, detail={"code": "upstream", "message": f"播放列表返回 {status}"})
     text = raw.decode("utf-8", errors="replace")
-    base = str(upstream.url)
     secret = settings.secret_key
 
     def proxy(target: str) -> str:

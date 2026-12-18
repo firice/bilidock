@@ -573,7 +573,11 @@ async def agent_manifest(request: Request):
         "openapi": "/openapi.json",
         "docs": "/docs",
         "health": "/api/health",
-        "auth": {"type": "none", "note": "默认无鉴权；公网部署务必在反向代理层加认证与 HTTPS。"},
+        "auth": {
+            "type": "app-token-or-session",
+            "header": "X-BiliDock-App-Token",
+            "note": "浏览器使用会话 Cookie；直接调用 Agent API 时携带数据目录中的 app.token。",
+        },
         "cli": {
             "command": "python -m app.cli",
             "docker": "docker compose exec bilidock python -m app.cli --help",

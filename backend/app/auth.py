@@ -269,6 +269,13 @@ def is_public_path(request: Request) -> bool:
         return True
     if path == "/api/auth/bootstrap" and method in {"GET", "HEAD"}:
         return True
+    # Signed media and cast URLs are intentionally usable by a video element,
+    # a TV, or another device that does not share the browser session.
+    if method in {"GET", "HEAD"} and (
+        path in {"/img", "/media", "/media/hls"}
+        or path.startswith("/api/cast/")
+    ):
+        return True
     return path == "/api/auth/session" and method == "POST"
 
 
@@ -301,6 +308,15 @@ async def enforce_request(request: Request, manager: AuthManager) -> Session | N
         return None
     settings = manager.settings(request)
     if manager.disabled(settings):
+        return None
+    # Machine clients, including the documented agent API, authenticate with
+    # the generated app token instead of first creating a browser session.
+    candidate = (
+        request.headers.get(APP_TOKEN_HEADER)
+        or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    )
+    if manager.valid_app_token(settings, candidate):
+        request.state.app_token_auth = True
         return None
     if is_public_path(request):
         if is_session_login(request):

@@ -146,3 +146,27 @@ async def test_open_media_pinned_owns_and_closes_fresh_client(monkeypatch):
     assert response.closed is True
     assert external.closed is True
     await owned.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pinned_transport_accepts_httpcore_keyword_host(monkeypatch):
+    transport = client_module._PinnedAsyncTransport("cdn.example", "93.184.216.34")
+    backend = transport._pool._network_backend
+    seen = {}
+
+    async def fake_connect(host, port, timeout=None, local_address=None, socket_options=None):
+        seen.update(
+            host=host,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+        return object()
+
+    monkeypatch.setattr(backend._backend, "connect_tcp", fake_connect)
+    await backend.connect_tcp(host="cdn.example", port=443)
+    await transport.aclose()
+
+    assert seen["host"] == "93.184.216.34"
+    assert seen["port"] == 443

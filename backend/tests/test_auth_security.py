@@ -39,6 +39,43 @@ async def test_factory_reset_requires_session_and_csrf(api, app, settings):
     assert allowed.json()["ok"] is True
 
 
+@pytest.mark.asyncio
+async def test_signed_media_and_cast_urls_do_not_require_browser_session(api, app, settings):
+    settings.auth_disabled = False
+    settings.app_token = "unit-app-token"
+
+    image = await api.get("/img", params={"u": "bad", "sig": "bad"})
+    assert image.status_code == 400
+    assert image.json()["error"]["code"] == "bad_token"
+
+    cast = await api.get("/api/cast/BV1xx411c7mD.1.80/index.m3u8", params={"sig": "wrong"})
+    assert cast.status_code == 403
+    assert cast.json()["error"]["code"] == "cast_denied"
+
+
+@pytest.mark.asyncio
+async def test_agent_api_accepts_app_token_without_session_or_csrf(api, settings):
+    settings.auth_disabled = False
+    settings.app_token = "unit-app-token"
+
+    denied = await api.get("/api/agent/manifest")
+    assert denied.status_code == 401
+
+    allowed = await api.get(
+        "/api/agent/manifest",
+        headers={"X-BiliDock-App-Token": settings.app_token},
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["auth"]["type"] == "app-token-or-session"
+
+    changed = await api.put(
+        "/api/settings",
+        json={"quality": 80},
+        headers={"X-BiliDock-App-Token": settings.app_token},
+    )
+    assert changed.status_code == 200
+
+
 def test_live_websocket_rejects_missing_session(app, settings):
     settings.auth_disabled = False
     client = TestClient(app)

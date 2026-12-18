@@ -48,8 +48,8 @@ class _PinnedAsyncTransport(httpx.AsyncHTTPTransport):
             def __init__(self) -> None:
                 self._backend = httpcore.AnyIOBackend()
 
-            async def connect_tcp(self, target_host, port, timeout=None, local_address=None, socket_options=None):
-                destination = ip if _canonical_host(str(target_host)) == expected else target_host
+            async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                destination = ip if _canonical_host(str(host)) == expected else host
                 return await self._backend.connect_tcp(destination, port, timeout, local_address, socket_options)
 
             async def connect_unix_socket(self, path, timeout=None, socket_options=None):
