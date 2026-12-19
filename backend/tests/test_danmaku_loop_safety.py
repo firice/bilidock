@@ -54,14 +54,14 @@ def test_loop_lock_gives_each_loop_its_own_instance():
     from app.concurrency import loop_lock
 
     holder = loop_lock()
-    seen: list[int] = []
+    seen: list[object] = []
 
     async def grab() -> None:
         first = holder.get()
         second = holder.get()
         assert first is second
-        seen.append(id(first))
+        seen.append(first)
 
     asyncio.run(grab())
     asyncio.run(grab())
-    assert len(set(seen)) == 2
+    assert seen[0] is not seen[1]

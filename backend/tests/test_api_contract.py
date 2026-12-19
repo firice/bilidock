@@ -19,6 +19,7 @@ def test_openapi_exposes_agent_and_download_routes():
     assert "/api/download/batch" in paths
     assert "/api/agent/manifest" in paths
     assert "/api/agent/tools" in paths
+    assert "/media/bili" in paths
     assert "未保存的地址和 Key 只用于本次请求" in paths["/api/asr/openai/models"]["post"]["description"]
 
 
@@ -34,6 +35,14 @@ def test_formats_cid_is_optional():
     params = spec["paths"]["/api/video/{bvid}/formats"]["get"]["parameters"]
     cid = next(item for item in params if item["name"] == "cid")
     assert cid["required"] is False
+
+
+def test_video_subtitles_and_comment_replies_declare_required_parameters():
+    spec = create_app().openapi()
+    subtitle_params = spec["paths"]["/api/video/{bvid}/subtitles"]["get"]["parameters"]
+    assert {item["name"] for item in subtitle_params} >= {"cid", "aid"}
+    replies_params = spec["paths"]["/api/comments/{aid}/replies"]["get"]["parameters"]
+    assert {item["name"] for item in replies_params} >= {"root", "pn", "ps", "pages"}
 
 
 def test_openapi_validation_errors_match_runtime_envelope():

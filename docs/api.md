@@ -110,7 +110,8 @@ API 错误统一使用以下结构：
 - `GET /api/video/{bvid}/progressive`：返回单文件 progressive MP4 的 JSON 元数据和签名 URL。
 - `GET /api/video/{bvid}/playurl`：播放地址信息。
 - `GET /api/video/{bvid}/mpd`：MPD 播放描述。
-- `GET /api/video/{bvid}/danmaku`、`/comments`、`/subtitles`、`/sponsor`、`/silence`：弹幕、评论、字幕和跳过片段接口。
+- `GET /api/video/{bvid}/danmaku?cid=...`、`/comments?aid=...`、`/subtitles?cid=...&aid=...`、`/sponsor`、`/silence?cid=...`：弹幕、评论、字幕和跳过片段接口。字幕接口同时需要视频 `cid` 和 `aid`；缺少参数会返回 422。
+- `GET /api/comments/{aid}/replies?root=...&pn=1&ps=20&pages=1`：读取评论楼中楼回复。
 
 B 站视频返回的播放 URL 使用 `/media/bili` 签名代理；普通媒体 URL 使用 `/media`。播放器会保留 Range、Content-Range 和 Accept-Ranges 响应头。
 
