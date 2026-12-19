@@ -307,7 +307,22 @@ async def test_media_proxy_rejects_foreign_host(api: httpx.AsyncClient, settings
 async def test_bilibili_media_proxy_allows_partner_redirect_and_normalizes_iso_bmff_mime(
     api: httpx.AsyncClient, app, settings, monkeypatch
 ):
-    from app.media_token import bilibili_media_proxied
+    from urllib.parse import urlsplit
+
+    from app.media_token import BILIBILI_MEDIA_HOSTS, bilibili_media_proxied, proxied
+    from app.url_security import UnsafeUrl
+
+    start = "https://upos-sz-mirrorhw.bilivideo.com/audio.m4s"
+    target = "https://zz10.yirujs.com/audio.m4s"
+    opened = []
+    closed_redirects = []
+
+    class Redirect:
+        status_code = 302
+        headers = {"location": target}
+
+        async def aclose(self):
+            closed_redirects.append(True)
 
     class Upstream:
         status_code = 200
@@ -319,22 +334,33 @@ async def test_bilibili_media_proxy_allows_partner_redirect_and_normalizes_iso_b
         async def aclose(self):
             return None
 
-    upstream = Upstream()
-    captured = {}
-
     async def open_media_pinned(url, range_header=None, *, allowed_hosts=None):
-        captured["url"] = url
-        captured["allowed_hosts"] = allowed_hosts
-        return upstream
+        host = urlsplit(url).hostname or ""
+        opened.append((host, allowed_hosts))
+        if host == "upos-sz-mirrorhw.bilivideo.com":
+            return Redirect()
+        if host.endswith("yirujs.com"):
+            if not any(host == suffix or host.endswith("." + suffix) for suffix in allowed_hosts):
+                raise UnsafeUrl("目标域名不在允许列表中")
+            return Upstream()
+        raise AssertionError(f"unexpected media host: {host}")
 
     monkeypatch.setattr(app.state.bili, "open_media_pinned", open_media_pinned, raising=False)
-    response = await api.get(
-        bilibili_media_proxied("https://upos-sz-mirrorhw.bilivideo.com/audio.m4s", settings.secret_key)
-    )
+    generic = await api.get(proxied(start, settings.secret_key))
+    assert generic.status_code == 400
+    assert generic.json()["error"]["code"] == "bad_host"
+    assert closed_redirects == [True]
+
+    response = await api.get(bilibili_media_proxied(start, settings.secret_key))
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("video/mp4")
-    assert "yirujs.com" in captured["allowed_hosts"]
+    assert response.content == b"\x00\x00\x00\x20ftypiso5"
+    assert "yirujs.com" in BILIBILI_MEDIA_HOSTS
+    assert opened[-2][0] == "upos-sz-mirrorhw.bilivideo.com"
+    assert opened[-1][0] == "zz10.yirujs.com"
+    assert opened[-1][1] == BILIBILI_MEDIA_HOSTS
+    assert closed_redirects == [True, True]
 
 
 async def test_image_proxy_requires_signature(api: httpx.AsyncClient):
