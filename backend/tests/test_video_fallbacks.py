@@ -269,7 +269,7 @@ async def test_playurl_primary_success_keeps_old_behaviour(settings):
     assert len(play["qualities"]) == 3
     assert len(play["audios"]) == 2
     assert play["durl"] == []
-    assert play["qualities"][0]["url"].startswith("/media?u=")
+    assert play["qualities"][0]["url"].startswith("/media/bili?u=")
     assert play["audios"][0]["rawBackupUrls"] == []
 
 
@@ -384,7 +384,7 @@ async def test_progressive_returns_single_muxed_mp4(settings):
 
     stream = await video_service.get_progressive(client, settings, BV, 111)
 
-    assert stream["url"].startswith("/media?u=")
+    assert stream["url"].startswith("/media/bili?u=")
     assert stream["quality"] == 64
     assert stream["format"] == "mp4720"
     assert stream["size"] == 415880138
@@ -409,7 +409,7 @@ async def test_progressive_uses_pgc_preview_for_bangumi(settings):
 
     assert stream["source"] == "pgc"
     assert stream["isPreview"] is True
-    assert stream["url"].startswith("/media?u=")
+    assert stream["url"].startswith("/media/bili?u=")
 
 
 async def test_progressive_raises_when_nothing_playable(settings):
@@ -470,7 +470,7 @@ async def test_formats_exposes_progressive_single_file(app, api):
     assert progressive["sizeExact"] is True
     assert progressive["source"] == "html5"
     assert progressive["desc"]
-    assert progressive["url"].startswith("/media?u=")
+    assert progressive["url"].startswith("/media/bili?u=")
     assert "bilivideo" not in progressive["url"]
 
 
@@ -564,7 +564,7 @@ async def test_formats_keeps_working_when_no_progressive_stream(app, api):
     assert body["progressive"] is None
     assert body["dash"] is True
     assert len(body["videos"]) == 3
-    assert body["videos"][0]["url"].startswith("/media?u=")
+    assert body["videos"][0]["url"].startswith("/media/bili?u=")
 
 
 async def test_formats_reuses_durl_from_playurl_for_bangumi_preview(app, api):
@@ -598,7 +598,7 @@ async def test_progressive_endpoint_returns_proxied_link(app, api):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["url"].startswith("/media?u=")
+    assert body["url"].startswith("/media/bili?u=")
     assert body["quality"] == 64
     assert body["format"] == "mp4720"
     assert body["size"] == 415880138

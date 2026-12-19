@@ -304,6 +304,39 @@ async def test_media_proxy_rejects_foreign_host(api: httpx.AsyncClient, settings
     assert response.json()["error"]["code"] == "bad_host"
 
 
+async def test_bilibili_media_proxy_allows_partner_redirect_and_normalizes_iso_bmff_mime(
+    api: httpx.AsyncClient, app, settings, monkeypatch
+):
+    from app.media_token import bilibili_media_proxied
+
+    class Upstream:
+        status_code = 200
+        headers = {"content-type": "application/json", "content-length": "12"}
+
+        async def aiter_raw(self, _chunk_size):
+            yield b"\x00\x00\x00\x20ftypiso5"
+
+        async def aclose(self):
+            return None
+
+    upstream = Upstream()
+    captured = {}
+
+    async def open_media_pinned(url, range_header=None, *, allowed_hosts=None):
+        captured["url"] = url
+        captured["allowed_hosts"] = allowed_hosts
+        return upstream
+
+    monkeypatch.setattr(app.state.bili, "open_media_pinned", open_media_pinned, raising=False)
+    response = await api.get(
+        bilibili_media_proxied("https://upos-sz-mirrorhw.bilivideo.com/audio.m4s", settings.secret_key)
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("video/mp4")
+    assert "yirujs.com" in captured["allowed_hosts"]
+
+
 async def test_image_proxy_requires_signature(api: httpx.AsyncClient):
     token = image_proxied("https://i0.hdslb.com/a.png", "unit-test-secret").split("&sig=", 1)[0]
     response = await api.get(token)

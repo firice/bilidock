@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .bili import sizes as size_probe
-from .media_token import proxied, sign
+from .media_token import bilibili_media_proxied, sign
 
 PLAYURL_URL = "https://api.bilibili.com/x/player/playurl"
 PGC_PLAYURL_URL = "https://api.bilibili.com/pgc/player/web/v2/playurl"
@@ -200,7 +200,7 @@ class CastService:
                         "bandwidth": int(item.get("size") or 0),
                         "size": int(item.get("size") or 0),
                         "sizeExact": bool(item.get("size")),
-                        "url": proxied(raw, self.settings.secret_key),
+                        "url": bilibili_media_proxied(raw, self.settings.secret_key),
                         "mode": "direct",
                         "preview": True,
                     }

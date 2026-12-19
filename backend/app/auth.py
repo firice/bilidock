@@ -261,7 +261,9 @@ def is_public_path(request: Request) -> bool:
         return True
     # Signed media and cast URLs are intentionally usable by a video element,
     # a TV, or another device that does not share the browser session.
-    if method in {"GET", "HEAD"} and (path in {"/img", "/media", "/media/hls"} or path.startswith("/api/cast/")):
+    if method in {"GET", "HEAD"} and (
+        path in {"/img", "/media", "/media/bili", "/media/hls"} or path.startswith("/api/cast/")
+    ):
         return True
     return path == "/api/auth/session" and method == "POST"
 

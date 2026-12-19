@@ -9,7 +9,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from .bili.client import BiliClient
 from .config import Settings
-from .media_token import decode, is_allowed, verify
+from .media_token import ALLOWED_MEDIA_HOSTS, BILIBILI_MEDIA_HOSTS, decode, verify
 from .url_security import UnsafeUrl
 
 router = APIRouter(tags=["media"])
@@ -32,6 +32,7 @@ async def _open_media(
     *,
     range_header: str | None = None,
     max_redirects: int | None = None,
+    allowed_hosts: tuple[str, ...] = ALLOWED_MEDIA_HOSTS,
 ) -> httpx.Response:
     """Fetch media with each redirect independently resolved and IP-pinned."""
 
@@ -46,7 +47,7 @@ async def _open_media(
         if canonical in visited:
             raise UnsafeUrl("上游重定向检测到循环")
         visited.add(canonical)
-        response = await client.open_media_pinned(current, range_header)
+        response = await client.open_media_pinned(current, range_header, allowed_hosts=allowed_hosts)
         if response.status_code not in {301, 302, 303, 307, 308}:
             return response
         location = response.headers.get("location")
@@ -59,25 +60,40 @@ async def _open_media(
         current = urljoin(current, location)
 
 
-def _validate(url: str, sig: str, secret: str) -> None:
+def _validate(url: str, sig: str, secret: str, allowed_hosts: tuple[str, ...]) -> None:
     if not verify(secret, url, sig):
         raise HTTPException(status_code=403, detail={"code": "bad_signature", "message": "媒体链接签名无效"})
-    if not is_allowed(url):
+    from .url_security import split_safe_url
+
+    try:
+        split_safe_url(url, allowed_hosts=allowed_hosts)
+    except UnsafeUrl:
         raise HTTPException(status_code=400, detail={"code": "bad_host", "message": "不支持代理该域名"})
 
 
-async def media_proxy(request: Request, u: str = Query(...), sig: str = Query(...)):
+async def _media_proxy(
+    request: Request,
+    u: str,
+    sig: str,
+    allowed_hosts: tuple[str, ...],
+    *,
+    normalize_bilibili_mime: bool = False,
+):
     settings = _settings(request)
     try:
         url = decode(u)
     except ValueError:
         raise HTTPException(status_code=400, detail={"code": "bad_token", "message": "媒体链接无效"}) from None
-    _validate(url, sig, settings.secret_key)
+    _validate(url, sig, settings.secret_key, allowed_hosts)
     client = _client(request)
     range_header = request.headers.get("range")
     try:
         upstream = await _open_media(
-            client, url, range_header=range_header, max_redirects=settings.media_proxy_max_redirects
+            client,
+            url,
+            range_header=range_header,
+            max_redirects=settings.media_proxy_max_redirects,
+            allowed_hosts=allowed_hosts,
         )
     except UnsafeUrl as exc:
         raise HTTPException(status_code=400, detail={"code": "bad_host", "message": str(exc)}) from exc
@@ -102,9 +118,28 @@ async def media_proxy(request: Request, u: str = Query(...), sig: str = Query(..
         await upstream.aclose()
         return Response(status_code=upstream.status_code, headers=headers)
 
+    raw_iterator = upstream.aiter_raw(65536)
+    try:
+        first_chunk = await anext(raw_iterator, b"")
+    except httpx.HTTPError as exc:
+        await upstream.aclose()
+        raise HTTPException(
+            status_code=502, detail={"code": "upstream", "message": f"上游媒体请求失败: {exc}"}
+        ) from exc
+    content_type = str(headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if (
+        normalize_bilibili_mime
+        and content_type in {"application/json", "text/json"}
+        and len(first_chunk) >= 8
+        and first_chunk[4:8] == b"ftyp"
+    ):
+        headers["content-type"] = "video/mp4"
+
     async def stream():
         try:
-            async for chunk in upstream.aiter_raw(65536):
+            if first_chunk:
+                yield first_chunk
+            async for chunk in raw_iterator:
                 yield chunk
         finally:
             await upstream.aclose()
@@ -114,8 +149,26 @@ async def media_proxy(request: Request, u: str = Query(...), sig: str = Query(..
     )
 
 
+async def media_proxy(request: Request, u: str = Query(...), sig: str = Query(...)):
+    return await _media_proxy(request, u, sig, ALLOWED_MEDIA_HOSTS)
+
+
+async def bilibili_media_proxy(request: Request, u: str = Query(...), sig: str = Query(...)):
+    return await _media_proxy(
+        request,
+        u,
+        sig,
+        BILIBILI_MEDIA_HOSTS,
+        normalize_bilibili_mime=True,
+    )
+
+
 router.add_api_route("/media", media_proxy, methods=["GET"], name="media_proxy")
 router.add_api_route("/media", media_proxy, methods=["HEAD"], name="media_proxy_head", include_in_schema=False)
+router.add_api_route("/media/bili", bilibili_media_proxy, methods=["GET"], name="bilibili_media_proxy")
+router.add_api_route(
+    "/media/bili", bilibili_media_proxy, methods=["HEAD"], name="bilibili_media_proxy_head", include_in_schema=False
+)
 
 
 def _looks_like_playlist(url: str) -> bool:
@@ -130,7 +183,7 @@ async def hls_proxy(request: Request, u: str = Query(...), sig: str = Query(...)
         url = decode(u)
     except ValueError:
         raise HTTPException(status_code=400, detail={"code": "bad_token", "message": "播放列表链接无效"}) from None
-    _validate(url, sig, settings.secret_key)
+    _validate(url, sig, settings.secret_key, ALLOWED_MEDIA_HOSTS)
     client = _client(request)
     upstream = None
     try:
@@ -186,7 +239,7 @@ async def image_proxy(request: Request, u: str = Query(...), sig: str = Query(..
         url = decode(u)
     except ValueError:
         raise HTTPException(status_code=400, detail={"code": "bad_token", "message": "图片链接无效"}) from None
-    _validate(url, sig, settings.secret_key)
+    _validate(url, sig, settings.secret_key, ALLOWED_MEDIA_HOSTS)
     client = _client(request)
     try:
         resp = await _open_media(client, url, max_redirects=settings.media_proxy_max_redirects)

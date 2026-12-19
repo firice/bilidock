@@ -120,7 +120,7 @@ async def test_cast_options_returns_direct_member_preview(settings, monkeypatch)
     assert result["preview"] is True
     assert item["mode"] == "direct"
     assert item["preview"] is True
-    assert item["url"].startswith("/media?u=")
+    assert item["url"].startswith("/media/bili?u=")
     assert "预览" in item["label"]
 
 

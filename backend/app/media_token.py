@@ -19,10 +19,10 @@ ALLOWED_MEDIA_HOSTS = (
     "biliapi.net",
     "szbdyd.com",
 )
-# Bilibili DASH audio may redirect through its China Mobile CDN partner.
-# Keep this suffix scoped to ASR audio downloads rather than the generic media
-# proxy, which handles images and arbitrary video streams too.
-BILIBILI_AUDIO_HOSTS = (*ALLOWED_MEDIA_HOSTS, "yirujs.com")
+# Signed Bilibili playback streams can redirect through its China Mobile CDN
+# partner. This list is used only by the dedicated signed Bilibili media route.
+BILIBILI_MEDIA_HOSTS = (*ALLOWED_MEDIA_HOSTS, "yirujs.com")
+BILIBILI_AUDIO_HOSTS = BILIBILI_MEDIA_HOSTS
 
 
 def _b64(data: bytes) -> str:
@@ -53,6 +53,10 @@ def proxied(url: str, secret: str, *, endpoint: str = "/media") -> str:
     token = _b64(url.encode("utf-8"))
     sig = sign(secret, url)
     return f"{endpoint}?u={token}&sig={sig}"
+
+
+def bilibili_media_proxied(url: str, secret: str) -> str:
+    return proxied(url, secret, endpoint="/media/bili")
 
 
 def image_proxied(url: str, secret: str = "") -> str:

@@ -736,9 +736,15 @@ class BiliClient:
         request = self._media_http.build_request("GET", url, headers=headers)
         return await self._media_http.send(request, stream=True)
 
-    async def open_media_pinned(self, url: str, range_header: str | None = None) -> _OwnedResponse:
+    async def open_media_pinned(
+        self,
+        url: str,
+        range_header: str | None = None,
+        *,
+        allowed_hosts: tuple[str, ...] = ALLOWED_MEDIA_HOSTS,
+    ) -> _OwnedResponse:
         """Open one media hop using the DNS result used for the connection."""
-        parts, ip = await resolve_public_host(url, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+        parts, ip = await resolve_public_host(url, allowed_hosts=allowed_hosts)
         headers = {
             "User-Agent": self._ua,
             "Referer": WWW_REFERER,

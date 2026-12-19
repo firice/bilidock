@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ..config import Settings
-from ..media_token import proxied, subtitle_filename
+from ..media_token import bilibili_media_proxied, subtitle_filename
 from ..store import Store
 from ..url_security import validate_remote_url
 from .client import BiliClient, av2bv, bv2av, dm_img_params, parse_int
@@ -134,9 +134,9 @@ def _stream_entry(item: dict[str, Any], kind: str, secret: str, duration: int = 
     qn = parse_int(item.get("id"))
     entry = {
         "id": qn,
-        "url": proxied(url, secret),
+        "url": bilibili_media_proxied(url, secret),
         "rawUrl": url,
-        "backupUrls": [proxied(u, secret) for u in urls[1:]],
+        "backupUrls": [bilibili_media_proxied(u, secret) for u in urls[1:]],
         "rawBackupUrls": urls[1:],
         "codecs": item.get("codecs") or "",
         "codecid": parse_int(item.get("codecid")),
@@ -397,11 +397,11 @@ def _durl_play(
         "audios": [],
         "durl": [
             {
-                "url": proxied(item.get("url"), settings.secret_key),
+                "url": bilibili_media_proxied(item.get("url"), settings.secret_key),
                 "rawUrl": item.get("url"),
                 "length": parse_int(item.get("length")),
                 "size": parse_int(item.get("size")),
-                "backupUrls": [proxied(u, settings.secret_key) for u in (item.get("backup_url") or [])],
+                "backupUrls": [bilibili_media_proxied(u, settings.secret_key) for u in (item.get("backup_url") or [])],
                 "rawBackupUrls": [str(u) for u in (item.get("backup_url") or []) if str(u or "").strip()],
                 "quality": parse_int(item.get("quality") or quality),
             }
@@ -469,9 +469,9 @@ def _progressive_entry(
     quality = parse_int(item.get("quality") or meta.get("quality"))
     raw = item.get("url") or ""
     return {
-        "url": proxied(raw, settings.secret_key),
+        "url": bilibili_media_proxied(raw, settings.secret_key),
         "rawUrl": raw,
-        "backupUrls": [proxied(u, settings.secret_key) for u in (item.get("backup_url") or [])],
+        "backupUrls": [bilibili_media_proxied(u, settings.secret_key) for u in (item.get("backup_url") or [])],
         "quality": quality,
         "desc": quality_desc(quality, meta.get("accept_quality"), meta.get("accept_description")) or f"{quality}P",
         "format": meta.get("format") or "",
