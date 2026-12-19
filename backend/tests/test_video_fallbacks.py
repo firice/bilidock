@@ -270,6 +270,7 @@ async def test_playurl_primary_success_keeps_old_behaviour(settings):
     assert len(play["audios"]) == 2
     assert play["durl"] == []
     assert play["qualities"][0]["url"].startswith("/media?u=")
+    assert play["audios"][0]["rawBackupUrls"] == []
 
 
 async def test_historical_bv_stays_on_ugc_path(settings):
@@ -319,6 +320,7 @@ async def test_playurl_uses_html5_progressive_as_last_resort(settings):
     assert play["source"] == "html5"
     assert play["dash"] is False
     assert play["durl"][0]["rawUrl"].startswith(CDN)
+    assert play["durl"][0]["rawBackupUrls"] == [f"{CDN}/64-1-192-bak.mp4"]
     assert play["format"] == "mp4720"
 
 

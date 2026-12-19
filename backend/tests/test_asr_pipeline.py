@@ -8,6 +8,7 @@ from app.asr.formats import Segment, Transcript
 from app.asr.manager import AsrManager
 from app.config import Settings
 from app.jobs import JobManager
+from app.media_token import BILIBILI_AUDIO_HOSTS
 from app.store import Store
 
 
@@ -139,9 +140,87 @@ def test_bilibili_asr_allows_public_https_cdn_redirects(monkeypatch, tmp_path):
         )
         done = _wait(store, job["id"])
         assert done["status"] == "done", done
-        assert extract_kwargs["allowed_hosts"] is None
-        assert extract_kwargs["allow_unlisted_https_redirects"] is True
+        assert extract_kwargs["allowed_hosts"] == BILIBILI_AUDIO_HOSTS
+        assert extract_kwargs["allow_unlisted_https_redirects"] is False
         assert extract_kwargs["require_audio_stream"] is True
+    finally:
+        jobs.shutdown()
+
+
+def test_bilibili_asr_falls_back_to_raw_backup_audio_url(monkeypatch, tmp_path):
+    settings = Settings(data_dir=tmp_path, asr_provider="local", asr_model="tiny", asr_workers=1)
+    settings.ensure_dirs()
+    store = Store(settings.database_path)
+    jobs = JobManager(store, max_workers=1)
+    manager = AsrManager(settings, None, store, jobs)
+    calls = []
+
+    async def fake_playurl(_manager, _bvid, _cid, _payload):
+        return {
+            "dash": True,
+            "duration": 4,
+            "audios": [
+                {
+                    "rawUrl": "https://upos-sz-mirrorhw.bilivideo.com/primary.m4s",
+                    "rawBackupUrls": ["https://upos-sz-mirrorbd.bilivideo.com/backup.m4s"],
+                    "bandwidth": 128000,
+                    "label": "128K",
+                }
+            ],
+        }
+
+    def fake_extract(src, dest, **kwargs):
+        calls.append(src)
+        if src.endswith("primary.m4s"):
+            raise asr_engine.AudioExtractionError("primary CDN failed")
+        Path(dest).write_bytes(b"a" * 4096)
+        return Path(dest)
+
+    monkeypatch.setattr(AsrManager, "_fetch_playurl", fake_playurl)
+    monkeypatch.setattr(asr_engine, "create_transcriber", lambda _settings: FakeTranscriber())
+    monkeypatch.setattr(asr_engine, "extract_audio", fake_extract)
+    monkeypatch.setattr(asr_engine, "probe_duration", lambda *_args, **_kwargs: 4.0)
+    try:
+        job = manager.start({"source": "bilibili", "bvid": "BV1test", "cid": 123, "language": "zh"})
+        done = _wait(store, job["id"])
+        assert done["status"] == "done", done
+        assert calls == [
+            "https://upos-sz-mirrorhw.bilivideo.com/primary.m4s",
+            "https://upos-sz-mirrorbd.bilivideo.com/backup.m4s",
+        ]
+    finally:
+        jobs.shutdown()
+
+
+def test_url_asr_keeps_allowed_initial_host_and_allows_https_cdn_redirects(monkeypatch, tmp_path):
+    settings = Settings(data_dir=tmp_path, asr_provider="local", asr_model="tiny", asr_workers=1)
+    settings.ensure_dirs()
+    store = Store(settings.database_path)
+    jobs = JobManager(store, max_workers=1)
+    manager = AsrManager(settings, None, store, jobs)
+    extract_kwargs = {}
+
+    def fake_extract(_src, dest, **kwargs):
+        extract_kwargs.update(kwargs)
+        Path(dest).write_bytes(b"a" * 4096)
+        return Path(dest)
+
+    monkeypatch.setattr(asr_engine, "create_transcriber", lambda _settings: FakeTranscriber())
+    monkeypatch.setattr(asr_engine, "extract_audio", fake_extract)
+    monkeypatch.setattr(asr_engine, "probe_duration", lambda *_args, **_kwargs: 6.0)
+    try:
+        job = manager.start(
+            {
+                "source": "url",
+                "url": "https://upos-sz-mirrorhw.bilivideo.com/audio.m4s",
+                "title": "URL redirect test",
+                "language": "zh",
+            }
+        )
+        done = _wait(store, job["id"])
+        assert done["status"] == "done", done
+        assert extract_kwargs["allowed_hosts"] != BILIBILI_AUDIO_HOSTS
+        assert extract_kwargs["allow_unlisted_https_redirects"] is True
     finally:
         jobs.shutdown()
 

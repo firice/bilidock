@@ -11,7 +11,7 @@ from ..bili import video as video_service
 from ..bili.client import BiliClient
 from ..config import Settings
 from ..jobs import JobContext, JobManager, error_summary
-from ..media_token import ALLOWED_MEDIA_HOSTS, is_allowed
+from ..media_token import ALLOWED_MEDIA_HOSTS, BILIBILI_AUDIO_HOSTS, is_allowed
 from ..store import Store
 from . import engine as asr_engine
 from . import formats as asr_formats
@@ -69,18 +69,20 @@ class AsrManager:
                 categories=prefs.get("sponsorCategories"),
             )
 
-    def _audio_input(self, ctx: JobContext, payload: dict[str, Any]) -> tuple[str, dict[str, str] | None, Path | None]:
+    def _audio_input(
+        self, ctx: JobContext, payload: dict[str, Any]
+    ) -> tuple[list[str], dict[str, str] | None, Path | None]:
         source = payload.get("source") or "bilibili"
         if source == "upload":
             path = Path(payload.get("audioPath") or "")
             if not path.exists():
                 raise RuntimeError("上传的音频文件不存在")
-            return str(path), None, path
+            return [str(path)], None, path
         if source == "url":
             url = payload.get("url") or ""
             if not url or not is_allowed(url):
                 raise RuntimeError("不支持的音频地址")
-            return url, {"Referer": "https://www.bilibili.com/", "User-Agent": self.settings.user_agent}, None
+            return [url], {"Referer": "https://www.bilibili.com/", "User-Agent": self.settings.user_agent}, None
         bvid = payload.get("bvid") or ""
         cid = int(payload.get("cid") or 0)
         if bvid and not cid:
@@ -91,17 +93,24 @@ class AsrManager:
         play = asyncio.run(self._fetch_playurl(bvid, cid, payload))
         if play.get("dash"):
             audios = play.get("audios") or []
-            if not audios:
+            usable_audios = [
+                audio for audio in audios if isinstance(audio, dict) and str(audio.get("rawUrl") or "").strip()
+            ]
+            if not usable_audios:
                 raise RuntimeError("该视频没有独立音频流")
-            best = max(audios, key=lambda a: int(a.get("bandwidth") or 0))
+            best = max(usable_audios, key=lambda a: int(a.get("bandwidth") or 0))
             url = best.get("rawUrl")
+            candidates = [str(url)]
+            candidates.extend(str(item) for item in (best.get("rawBackupUrls") or []) if str(item or "").strip())
             label = best.get("label")
             ctx.update(message=f"音轨：{label}")
-            return url, {"Referer": "https://www.bilibili.com/", "User-Agent": self.settings.user_agent}, None
+            return candidates, {"Referer": "https://www.bilibili.com/", "User-Agent": self.settings.user_agent}, None
         durl = (play.get("durl") or [{}])[0]
         if not durl.get("rawUrl"):
             raise RuntimeError("没有可用的音频流")
-        return durl["rawUrl"], {"Referer": "https://www.bilibili.com/", "User-Agent": self.settings.user_agent}, None
+        candidates = [durl["rawUrl"]]
+        candidates.extend(str(item) for item in (durl.get("rawBackupUrls") or []) if str(item or "").strip())
+        return candidates, {"Referer": "https://www.bilibili.com/", "User-Agent": self.settings.user_agent}, None
 
     def _write_subtitles(self, job_id: str, segments: list[Any]) -> dict[str, str]:
         base = Path(self.settings.subtitle_dir)
@@ -146,23 +155,34 @@ class AsrManager:
             raise RuntimeError(reason)
 
         ctx.update(stage="准备音频", progress=0.03)
-        src, headers, uploaded = self._audio_input(ctx, payload)
+        sources, headers, uploaded = self._audio_input(ctx, payload)
         source = payload.get("source") or "bilibili"
-        allowed_audio_hosts = None if source == "bilibili" else ALLOWED_MEDIA_HOSTS
+        allowed_audio_hosts = BILIBILI_AUDIO_HOSTS if source == "bilibili" else ALLOWED_MEDIA_HOSTS
         ctx.check()
         audio_path = Path(settings.tmp_dir) / f"asr-{ctx.job_id}.mp3"
         try:
             ctx.update(stage="提取音频", progress=0.05, message="正在解码为 16kHz 单声道")
-            audio_path = asr_engine.extract_audio(
-                src,
-                audio_path,
-                ffmpeg_bin=settings.ffmpeg_bin,
-                headers=headers,
-                allowed_hosts=allowed_audio_hosts,
-                allow_unlisted_https_redirects=source in {"bilibili", "url"},
-                require_audio_stream=True,
-                ffprobe_bin=settings.ffprobe_bin,
-            )
+            last_error: Exception | None = None
+            for source_url in sources:
+                try:
+                    audio_path = asr_engine.extract_audio(
+                        source_url,
+                        audio_path,
+                        ffmpeg_bin=settings.ffmpeg_bin,
+                        headers=headers,
+                        allowed_hosts=allowed_audio_hosts,
+                        allow_unlisted_https_redirects=source == "url",
+                        require_audio_stream=True,
+                        ffprobe_bin=settings.ffprobe_bin,
+                    )
+                    break
+                except asr_engine.AudioExtractionError as exc:
+                    last_error = exc
+                    audio_path.unlink(missing_ok=True)
+            else:
+                if last_error is not None:
+                    raise last_error
+                raise RuntimeError("没有可用的音频流")
             if not audio_path.exists() or audio_path.stat().st_size < 1024:
                 raise RuntimeError("音频提取失败：输出文件为空")
             duration = asr_engine.probe_duration(audio_path, settings.ffprobe_bin) or float(

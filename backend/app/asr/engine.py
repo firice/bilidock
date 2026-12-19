@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import re
 import shutil
 import socket
 import subprocess
@@ -53,6 +54,14 @@ _SENSITIVE_REDIRECT_HEADERS = {
     "referer",
     "origin",
 }
+_REQUEST_HEADER_BLOCKLIST = {
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "proxy-connection",
+}
+_FULL_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
 _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="asr-dns")
 
 
@@ -367,7 +376,47 @@ def _url_origin(value: str) -> tuple[str, str, int] | None:
 def _headers_for_redirect(headers: dict[str, str], current: str, target: str) -> dict[str, str]:
     if _url_origin(current) == _url_origin(target):
         return headers
-    return {key: value for key, value in headers.items() if key.lower() not in _SENSITIVE_REDIRECT_HEADERS}
+    redirected: dict[str, str] = {}
+    for key, value in headers.items():
+        lower_key = key.lower()
+        if lower_key not in _SENSITIVE_REDIRECT_HEADERS:
+            redirected[key] = value
+            continue
+        # Bilibili's signed partner CDN redirects require the public site
+        # referer. Preserve only this fixed, credential-free value; arbitrary
+        # referers may contain tokens or private origins and must not travel.
+        if lower_key == "referer" and _is_safe_bilibili_referer(value):
+            redirected[key] = value
+    return redirected
+
+
+def _is_safe_bilibili_referer(value: str) -> bool:
+    try:
+        parts = urlsplit(str(value).strip())
+    except ValueError:
+        return False
+    return (
+        parts.scheme.lower() == "https"
+        and (parts.hostname or "").lower().rstrip(".") == "www.bilibili.com"
+        and parts.port in (None, 443)
+        and parts.path in {"", "/"}
+        and not parts.query
+        and not parts.fragment
+        and parts.username is None
+        and parts.password is None
+    )
+
+
+def _parse_full_content_range(value: str | None) -> tuple[int, int, int] | None:
+    if value is None:
+        return None
+    match = _FULL_CONTENT_RANGE_RE.fullmatch(str(value).strip())
+    if not match:
+        return None
+    start, end, total = (int(item) for item in match.groups())
+    if start != 0 or end < start or total <= 0 or end != total - 1:
+        return None
+    return start, end, total
 
 
 def safe_download_to_temp(
@@ -398,7 +447,13 @@ def safe_download_to_temp(
     max_redirects = min(max_redirects, _MAX_AUDIO_REDIRECTS)
     deadline = time.monotonic() + timeout
     current = str(src).strip()
-    request_headers = {str(key): str(value) for key, value in (headers or {}).items()}
+    request_headers = {
+        str(key): str(value)
+        for key, value in (headers or {}).items()
+        if str(key).lower() not in _REQUEST_HEADER_BLOCKLIST
+    }
+    if not any(key.lower() == "accept-encoding" for key in request_headers):
+        request_headers["Accept-Encoding"] = "identity"
     current_headers = request_headers
     visited_urls: set[tuple[str, str, int, str, str]] = set()
     temp_path: Path | None = None
@@ -464,7 +519,17 @@ def safe_download_to_temp(
                     current_headers = _headers_for_redirect(current_headers, current, target)
                     current = target
                     continue
-                if status != 200:
+                content_range = response.headers.get("content-range")
+                expected_range_length: int | None = None
+                if status == 200:
+                    if content_range is not None:
+                        raise AudioExtractionError("音频服务器返回了冲突的范围信息")
+                elif status == 206:
+                    parsed_range = _parse_full_content_range(content_range)
+                    if parsed_range is None:
+                        raise AudioExtractionError("音频服务器返回了不完整的范围响应")
+                    expected_range_length = parsed_range[2]
+                else:
                     raise AudioExtractionError(f"下载音频失败（HTTP {status}）")
                 content_length = response.headers.get("content-length")
                 announced: int | None = None
@@ -478,6 +543,8 @@ def safe_download_to_temp(
                         raise AudioExtractionError("音频服务器返回了无效大小") from exc
                     if announced <= 0 or announced > max_bytes:
                         raise AudioExtractionError("下载音频超过大小限制")
+                    if expected_range_length is not None and announced != expected_range_length:
+                        raise AudioExtractionError("音频服务器返回了不一致的范围长度")
                 if response.headers.get("transfer-encoding") and content_length is not None:
                     raise AudioExtractionError("音频服务器返回了冲突的长度信息")
                 content_encoding = str(response.headers.get("content-encoding") or "").strip().lower()
@@ -501,6 +568,8 @@ def safe_download_to_temp(
                     raise AudioExtractionError("下载音频为空")
                 if announced is not None and total != announced:
                     raise AudioExtractionError("下载音频长度与声明不一致")
+                if expected_range_length is not None and total != expected_range_length:
+                    raise AudioExtractionError("下载音频范围与实际长度不一致")
                 if _looks_like_manifest_or_text(temp_path):
                     raise AudioExtractionError("远程响应是媒体清单或文本内容，不能当作音频文件直接下载")
                 if require_audio_stream:
@@ -633,7 +702,6 @@ def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
                 probe,
                 "-v",
                 "error",
-                "-nostdin",
                 "-protocol_whitelist",
                 FFMPEG_PROTOCOL_WHITELIST,
                 "-show_entries",
@@ -644,11 +712,18 @@ def probe_duration(path: str | Path, ffprobe_bin: str = "ffprobe") -> float:
             ],
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
             timeout=_FFPROBE_TIMEOUT,
         )
         if proc.returncode != 0:
             return 0.0
-        return float((json.loads(proc.stdout or "{}").get("format") or {}).get("duration") or 0)
+        payload = json.loads(proc.stdout or "{}")
+        format_info = payload.get("format") if isinstance(payload, dict) else None
+        raw_duration = format_info.get("duration") if isinstance(format_info, dict) else None
+        if raw_duration in (None, "", "N/A"):
+            return 0.0
+        duration = float(raw_duration)
+        return duration if math.isfinite(duration) and duration >= 0 else 0.0
     except Exception:
         return 0.0
 
@@ -663,7 +738,6 @@ def _require_audio_stream(path: str | Path, ffprobe_bin: str) -> None:
                 probe,
                 "-v",
                 "error",
-                "-nostdin",
                 "-protocol_whitelist",
                 FFMPEG_PROTOCOL_WHITELIST,
                 "-show_entries",
@@ -674,6 +748,7 @@ def _require_audio_stream(path: str | Path, ffprobe_bin: str) -> None:
             ],
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
             timeout=_FFPROBE_TIMEOUT,
         )
         if proc.returncode != 0:
@@ -692,14 +767,15 @@ def _require_audio_stream(path: str | Path, ffprobe_bin: str) -> None:
     except (OSError, ValueError, TypeError) as exc:
         raise AudioExtractionError("验证下载音频格式失败") from exc
     duration_raw = format_info.get("duration")
-    try:
-        duration = float(duration_raw)
-    except TypeError, ValueError:
-        duration = math.nan
-    if not math.isfinite(duration) or duration <= 0:
-        raise AudioExtractionError("音频文件时长无效或为空")
-    if duration > _MAX_AUDIO_DURATION_SECONDS:
-        raise AudioExtractionError("音频文件时长超过限制")
+    if duration_raw not in (None, "", "N/A"):
+        try:
+            duration = float(duration_raw)
+        except (TypeError, ValueError) as exc:
+            raise AudioExtractionError("音频文件时长无效或为空") from exc
+        if not math.isfinite(duration) or duration < 0:
+            raise AudioExtractionError("音频文件时长无效或为空")
+        if duration > _MAX_AUDIO_DURATION_SECONDS:
+            raise AudioExtractionError("音频文件时长超过限制")
     audio_streams = [stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"]
     if not any(_audio_stream_is_usable(stream) for stream in audio_streams):
         raise AudioExtractionError("音频接口返回的文件不含音频流")
@@ -714,7 +790,8 @@ def _audio_stream_is_usable(stream: dict[str, Any]) -> bool:
         if value in (None, "", "N/A"):
             continue
         try:
-            if float(value) <= 0:
+            number = float(value)
+            if not math.isfinite(number) or number <= 0 or not number.is_integer():
                 return False
         except TypeError, ValueError:
             return False

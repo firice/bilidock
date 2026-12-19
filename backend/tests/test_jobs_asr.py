@@ -4,6 +4,7 @@ import json
 import socket
 import subprocess
 import time
+import wave
 from pathlib import Path
 
 import httpx
@@ -22,6 +23,7 @@ from app.asr.engine import (
 from app.asr.formats import Segment, clip, merge_short, parse_srt, shift, to_srt, to_txt
 from app.downloads import Downloads, _stream_output_args, safe_filename
 from app.jobs import JobContext, JobManager
+from app.media_token import BILIBILI_AUDIO_HOSTS
 
 
 def wait_status(store, job_id: str, timeout: float = 5.0) -> dict:
@@ -256,6 +258,17 @@ class TestAsrFormats:
 
 
 class TestAsrHelpers:
+    def test_bilibili_partner_redirect_keeps_fixed_referer(self):
+        current = "https://upos-sz-mirrorhw.bilivideo.com/audio.m4a"
+        target = "https://zz10.yirujs.com/audio.m4a"
+        headers = {"Referer": "https://www.bilibili.com/", "User-Agent": "test"}
+
+        redirected = asr_engine._headers_for_redirect(headers, current, target)
+
+        assert "yirujs.com" in BILIBILI_AUDIO_HOSTS
+        assert redirected["Referer"] == "https://www.bilibili.com/"
+        assert redirected["User-Agent"] == "test"
+
     def test_safe_download_validates_redirects_and_closes_responses(self, monkeypatch):
         responses = {
             "https://media.example/start": (302, {"location": "/audio.mp3"}, b""),
@@ -445,6 +458,56 @@ class TestAsrHelpers:
         assert all(key not in seen_headers[1] for key in ("authorization", "cookie", "x-api-key", "referer"))
         assert all("secret" not in str(item) for item in seen_headers[1:])
 
+    def test_safe_download_keeps_fixed_bilibili_referer_for_partner_redirect(self, monkeypatch):
+        start = "https://upos-sz-mirrorhw.bilivideo.com/audio.m4s"
+        target = "https://zz12.yirujs.com/audio.m4s"
+        seen_headers = []
+
+        class FakeResponse:
+            def __init__(self, status, headers, body=b"\x00binary!"):
+                self.status_code = status
+                self.headers = headers
+                self.body = body
+
+            def iter_bytes(self, _chunk_size):
+                yield self.body
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                request = httpx.Request(method, url, headers=headers or {})
+                seen_headers.append(request.headers)
+                return request
+
+            def send(self, request, stream=False):
+                if str(request.url) == start:
+                    return FakeResponse(302, {"location": target}, b"")
+                return FakeResponse(200, {"content-length": "8"})
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        path = safe_download_to_temp(
+            start,
+            headers={
+                "Referer": "https://www.bilibili.com/",
+                "Authorization": "Bearer secret",
+                "Cookie": "sid=secret",
+                "Origin": "https://www.bilibili.com",
+                "User-Agent": "test",
+            },
+            allowed_hosts=("bilivideo.com", "yirujs.com"),
+            require_audio_stream=False,
+        )
+        path.unlink(missing_ok=True)
+        assert seen_headers[1]["referer"] == "https://www.bilibili.com/"
+        assert seen_headers[1]["user-agent"] == "test"
+        assert all(key not in seen_headers[1] for key in ("authorization", "cookie", "origin"))
+
     def test_safe_download_rejects_redirect_loop_before_extra_request(self, monkeypatch):
         requested = []
         closed = []
@@ -479,7 +542,7 @@ class TestAsrHelpers:
         assert requested == ["https://media.example/audio.m4a"]
         assert closed == [True]
 
-    @pytest.mark.parametrize("status", [201, 202, 204, 205, 206, 207, 300, 304, 401, 403, 404, 429, 500])
+    @pytest.mark.parametrize("status", [201, 202, 204, 205, 207, 300, 304, 401, 403, 404, 429, 500])
     def test_safe_download_rejects_noncanonical_http_status_without_reading_body(self, monkeypatch, status):
         iterated = []
         closed = []
@@ -511,6 +574,90 @@ class TestAsrHelpers:
             safe_download_to_temp("https://media.example/audio.m4a", allowed_hosts=("media.example",))
         assert "secret body" not in str(caught.value)
         assert iterated == []
+        assert closed == [True]
+
+    def test_safe_download_accepts_complete_206_response(self, monkeypatch):
+        body = b"\x00\x01complete audio"
+        closed = []
+
+        class FakeResponse:
+            status_code = 206
+            headers = {
+                "content-length": str(len(body)),
+                "content-range": f"bytes 0-{len(body) - 1}/{len(body)}",
+            }
+
+            def iter_bytes(self, _chunk_size):
+                yield body
+
+            def close(self):
+                closed.append(True)
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        path = safe_download_to_temp(
+            "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a/b/c",
+            allowed_hosts=("bilivideo.com",),
+            require_audio_stream=False,
+        )
+        try:
+            assert path.read_bytes() == body
+        finally:
+            path.unlink(missing_ok=True)
+        assert closed == [True]
+
+    @pytest.mark.parametrize(
+        "headers,body,expected",
+        [
+            ({}, b"partial", "不完整的范围"),
+            ({"content-range": "bytes 1-6/7"}, b"partial", "不完整的范围"),
+            ({"content-range": "bytes 0-5/7"}, b"partial", "不完整的范围"),
+            ({"content-range": "bytes 0-6/7", "content-length": "6"}, b"partial", "不一致的范围长度"),
+        ],
+    )
+    def test_safe_download_rejects_incomplete_206_response(self, monkeypatch, headers, body, expected):
+        closed = []
+
+        class FakeResponse:
+            status_code = 206
+
+            def __init__(self):
+                self.headers = headers
+
+            def iter_bytes(self, _chunk_size):
+                yield body
+
+            def close(self):
+                closed.append(True)
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        with pytest.raises(AudioExtractionError, match=expected):
+            safe_download_to_temp(
+                "https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/a/b/c",
+                allowed_hosts=("bilivideo.com",),
+                require_audio_stream=False,
+            )
         assert closed == [True]
 
     @pytest.mark.parametrize(
@@ -561,6 +708,45 @@ class TestAsrHelpers:
                 require_audio_stream=False,
             )
         assert closed == [True]
+
+    def test_safe_download_sets_identity_encoding_and_blocks_framing_headers(self, monkeypatch):
+        body = b"\x00binary"
+        seen_headers = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-length": str(len(body))}
+
+            def iter_bytes(self, _chunk_size):
+                yield body
+
+            def close(self):
+                return None
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                request = httpx.Request(method, url, headers=headers or {})
+                seen_headers.append(request.headers)
+                return request
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        path = safe_download_to_temp(
+            "https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/a/b/c",
+            headers={"Host": "attacker.example", "Content-Length": "999", "Transfer-Encoding": "chunked"},
+            allowed_hosts=("bilivideo.com",),
+            require_audio_stream=False,
+        )
+        path.unlink(missing_ok=True)
+        assert seen_headers[0]["accept-encoding"] == "identity"
+        assert seen_headers[0]["host"] == "upos-sz-mirrorbd.bilivideo.com"
+        assert all(key not in seen_headers[0] for key in ("content-length", "transfer-encoding"))
 
     def test_safe_download_rejects_http_in_dynamic_redirect_mode(self, monkeypatch):
         monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
@@ -790,9 +976,56 @@ class TestAsrHelpers:
         )
         asr_engine._require_audio_stream(tmp_path / "audio.m4a", "ffprobe")
 
+    def test_audio_probe_command_does_not_use_ffmpeg_only_nostdin_flag(self, monkeypatch, tmp_path):
+        commands = []
+        kwargs_seen = []
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            kwargs_seen.append(kwargs)
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps(
+                    {
+                        "format": {"duration": "1"},
+                        "streams": [{"codec_type": "audio", "codec_name": "aac", "channels": 1, "sample_rate": 16000}],
+                    }
+                ),
+                stderr="",
+            )
+
+        monkeypatch.setattr(asr_engine.subprocess, "run", fake_run)
+        asr_engine._require_audio_stream(tmp_path / "audio.m4a", "ffprobe")
+        assert "-nostdin" not in commands[0]
+        assert commands[0][commands[0].index("-protocol_whitelist") + 1] == "file,pipe"
+        assert kwargs_seen[0]["stdin"] is subprocess.DEVNULL
+
+    @pytest.mark.parametrize("duration", ["0", "N/A", None])
+    def test_audio_probe_accepts_fragmented_media_without_total_duration(self, monkeypatch, tmp_path, duration):
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        format_info = {} if duration is None else {"duration": duration}
+        monkeypatch.setattr(
+            asr_engine.subprocess,
+            "run",
+            lambda command, **_kwargs: subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps(
+                    {
+                        "format": format_info,
+                        "streams": [{"codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": 44100}],
+                    }
+                ),
+                stderr="",
+            ),
+        )
+        asr_engine._require_audio_stream(tmp_path / "fragmented.m4s", "ffprobe")
+
     @pytest.mark.parametrize(
         "duration,expected",
-        [("0", "时长无效"), ("N/A", "时长无效"), ("nan", "时长无效"), ("172801", "时长超过")],
+        [("nan", "时长无效"), ("inf", "时长无效"), ("-1", "时长无效"), ("172801", "时长超过")],
     )
     def test_audio_probe_rejects_invalid_or_excessive_duration(self, monkeypatch, tmp_path, duration, expected):
         monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
@@ -833,6 +1066,41 @@ class TestAsrHelpers:
         )
         with pytest.raises(AudioExtractionError, match="不含音频流"):
             asr_engine._require_audio_stream(tmp_path / "audio.m4a", "ffprobe")
+
+    @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1.5"])
+    def test_audio_probe_rejects_nonfinite_or_fractional_audio_properties(self, monkeypatch, tmp_path, value):
+        monkeypatch.setattr(asr_engine.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        monkeypatch.setattr(
+            asr_engine.subprocess,
+            "run",
+            lambda command, **_kwargs: subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps(
+                    {
+                        "format": {"duration": "1"},
+                        "streams": [
+                            {"codec_type": "audio", "codec_name": "aac", "channels": value, "sample_rate": 16000}
+                        ],
+                    }
+                ),
+                stderr="",
+            ),
+        )
+        with pytest.raises(AudioExtractionError, match="不含音频流"):
+            asr_engine._require_audio_stream(tmp_path / "audio.m4s", "ffprobe")
+
+    def test_real_ffprobe_accepts_one_second_wav_when_available(self, tmp_path):
+        probe = asr_engine.shutil.which("ffprobe")
+        if not probe:
+            pytest.skip("ffprobe not installed")
+        path = tmp_path / "one-second.wav"
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(16000)
+            output.writeframes(b"\x00\x00" * 16000)
+        asr_engine._require_audio_stream(path, probe)
 
     def test_safe_download_rejects_oversized_response_and_cleans_temp(self, monkeypatch):
         closed: list[bool] = []

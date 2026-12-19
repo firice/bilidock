@@ -137,6 +137,7 @@ def _stream_entry(item: dict[str, Any], kind: str, secret: str, duration: int = 
         "url": proxied(url, secret),
         "rawUrl": url,
         "backupUrls": [proxied(u, secret) for u in urls[1:]],
+        "rawBackupUrls": urls[1:],
         "codecs": item.get("codecs") or "",
         "codecid": parse_int(item.get("codecid")),
         "bandwidth": parse_int(item.get("bandwidth")),
@@ -401,6 +402,7 @@ def _durl_play(
                 "length": parse_int(item.get("length")),
                 "size": parse_int(item.get("size")),
                 "backupUrls": [proxied(u, settings.secret_key) for u in (item.get("backup_url") or [])],
+                "rawBackupUrls": [str(u) for u in (item.get("backup_url") or []) if str(u or "").strip()],
                 "quality": parse_int(item.get("quality") or quality),
             }
             for item in items
