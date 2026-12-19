@@ -87,12 +87,12 @@ def _settings(request: Request) -> Settings:
 
 
 def _trim(job: dict[str, Any], full: bool = False) -> dict[str, Any]:
-    result = job.get("result") or {}
-    if result and not full:
-        result = {k: v for k, v in result.items() if k not in ("segments", "translatedSegments")}
-        if job.get("result", {}).get("summary"):
-            result["hasSummary"] = True
-        result["hasSegments"] = bool(job.get("result", {}).get("segments"))
+    stored_result = job.get("result") or {}
+    result = stored_result
+    if not full:
+        result = {k: v for k, v in stored_result.items() if k not in ("segments", "translatedSegments")}
+        result["hasSummary"] = bool(stored_result.get("summary"))
+        result["hasSegments"] = bool(stored_result.get("segments"))
     return {
         "id": job["id"],
         "kind": job["kind"],
@@ -457,6 +457,14 @@ async def delete_job(request: Request, job_id: str):
         ".translated.json",
     ):
         (base / f"{job_id}{suffix}").unlink(missing_ok=True)
+    audio_path = Path(str((job.get("payload") or {}).get("audioPath") or ""))
+    try:
+        tmp_dir = Path(settings.tmp_dir).resolve()
+        resolved_audio = audio_path.resolve()
+        if resolved_audio.is_relative_to(tmp_dir):
+            resolved_audio.unlink(missing_ok=True)
+    except OSError, ValueError:
+        pass
     (Path(settings.download_dir) / f"srcaudio-{job_id}.mp3").unlink(missing_ok=True)
     store.delete_job(job_id)
     return {"ok": True}
@@ -526,6 +534,11 @@ async def download_subtitle(
 
 @router.get("/jobs/{job_id}/audio")
 async def download_audio(request: Request, job_id: str):
+    job = _store(request).get_job(job_id)
+    if not job or job.get("kind") != "asr":
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "任务不存在"})
+    if job.get("status") != "done":
+        raise HTTPException(status_code=409, detail={"code": "not_ready", "message": "音频尚未生成"})
     settings = _settings(request)
     path = Path(settings.download_dir) / f"srcaudio-{job_id}.mp3"
     if not path.exists():

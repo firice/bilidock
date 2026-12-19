@@ -592,3 +592,9 @@ def test_trim_keeps_summary_but_removes_segments():
     assert "segments" not in trimmed["result"]
     assert trimmed["result"]["summary"]["key_points"] == ["point"]
     assert trimmed["result"]["hasSummary"] is True
+    assert trimmed["result"]["hasSegments"] is True
+
+
+def test_trim_reports_missing_summary_and_segments():
+    trimmed = _trim({"id": "job", "kind": "asr", "status": "queued", "result": {}})
+    assert trimmed["result"] == {"hasSummary": False, "hasSegments": False}

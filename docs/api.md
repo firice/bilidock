@@ -1,111 +1,152 @@
-# API 与 ASR 指南
+# BiliDock API 与 CLI 指南
 
-BiliDock 的完整 OpenAPI 文档由运行中的 FastAPI 自动生成：
+BiliDock 的接口定义以运行实例的 OpenAPI schema 为准。本文补充认证、常用请求字段、错误结构和异步任务流程。
 
-- `GET /docs`：Swagger UI。
-- `GET /redoc`：ReDoc。
+## 文档入口与服务地址
+
 - `GET /openapi.json`：OpenAPI 3 schema。
-- `GET /api-docs`：项目提供的 API 文档入口。
+- `GET /docs`：内置 Swagger UI。
+- `GET /api-docs`：BiliDock 的接口速查页面。
+- `GET /redoc`：HTTP 307 重定向到 `/api-docs`，当前没有单独部署 ReDoc 页面。
 
-本文列出 AI 转写常用接口。接口地址默认是 `http://127.0.0.1:3090`，响应为 JSON；错误通常使用 HTTP 4xx/5xx 和 `detail` 或 `error` 字段。
+Docker Compose 默认把宿主机 `127.0.0.1:3090` 映射到容器 `8080`。直接运行 Uvicorn 时，应用默认端口是 `8080`；CLI 默认请求 `http://127.0.0.1:8080`，可用 `BILIDOCK_URL` 或 `--api` 修改。
 
-API 认证默认开启。浏览器会自动完成会话初始化；可信的 Agent/REST 客户端可在每个请求中用 `X-BiliDock-App-Token` 携带数据目录中的 `app.token`，无需浏览器 Cookie 或 CSRF 令牌。需要使用会话模式时，先请求 `GET /api/auth/bootstrap` 获取 CSRF Cookie 和令牌，再用应用令牌和 `X-CSRF-Token` 请求 `POST /api/auth/session`，之后复用返回的会话 Cookie 和 CSRF 令牌访问其他接口。签名后的 `/img`、`/media`、`/media/hls` 和 `/api/cast/...` 只依靠 URL 签名，供图片、播放器和外部投屏设备直接访问。
+## 认证与错误
 
-CLI 客户端的源码入口是 `backend/app/cli.py`。从仓库根目录运行时，请把 `backend` 放入 Python 模块路径；它会读取 `BILIDOCK_APP_TOKEN`，或读取 `BILIDOCK_DATA_DIR/app.token`（默认 `./data/app.token`）：
+认证默认开启。除健康检查、认证 bootstrap/session 和签名媒体请求外，`/api/**` 路由需要认证。机器客户端可使用以下任一种方式：
 
-```bash
-PYTHONPATH=backend BILIDOCK_URL=http://127.0.0.1:8088 BILIDOCK_DATA_DIR=./data \
-  .venv/bin/python -m app.cli formats BV... --json
+- 请求头 `X-BiliDock-App-Token: <data-dir>/app.token`。
+- 请求头 `Authorization: Bearer <app-token>`。
+- `POST /api/auth/session` 的 JSON 字段 `token` 或 `appToken`。
+
+浏览器会话流程是：
+
+1. `GET /api/auth/bootstrap`，取得 `bilidock_session`、`bilidock_csrf` Cookie 和响应中的 `csrfToken`。
+2. `POST /api/auth/session`，携带应用令牌、`X-CSRF-Token`（值必须等于 CSRF Cookie）以及同源 `Origin` 或 `Referer`。
+3. 后续修改请求继续携带会话 Cookie 和匹配的 `X-CSRF-Token`。
+
+登录 B 站账号使用 `POST /api/auth/cookie`，JSON 字段为 `sessdata`、`bili_jct`、`dede_user_id`、`buvid3` 或完整的 `cookie` 字符串；缺少有效 `SESSDATA` 或校验失败返回 400。`POST /api/auth/logout` 清除登录态，`GET /api/me` 返回当前账号信息。
+
+API 错误统一使用以下结构：
+
+```json
+{
+  "error": {
+    "code": "job_not_found",
+    "message": "任务不存在"
+  }
+}
 ```
 
-`--token` 可覆盖自动读取的令牌。除 `health` 外，CLI 命令均通过 `X-BiliDock-App-Token` 访问受保护接口。
+常见状态码包括：400 请求或上游参数错误、401 未登录、403 签名/CSRF/权限错误、404 资源不存在、409 任务或媒体尚未就绪、413 上传过大、422 请求校验失败、502 上游服务失败。
 
-## 任务流程
+签名 URL 只免除浏览器会话认证，仍然必须通过签名校验和对应的目标主机白名单。通用 `/media`、`/media/hls`、`/img` 使用通用媒体白名单；B 站视频播放链接使用 `/media/bili`，它额外支持 B 站合作 CDN 重定向。
+
+## ASR 任务
 
 ### `POST /api/asr/upload`
 
-上传音频并创建后台转写任务。使用 `multipart/form-data`，字段包括 `file`、`language`、`model`、`translateTo`、`translateModel`、`summary`、`skipSilence` 和 `skipSponsor`。上传接口由浏览器保持等待，任务本身在后台执行；没有总任务超时。
+使用 `multipart/form-data` 上传音视频并创建后台任务。字段包括：`file`、`title`、`language`、`model`、`translateTo`、`translateModel`、`summary`、`skipSponsor`、`skipSilence`。接口会在文件写入并完成基础校验后立即返回排队任务对象，不会等待转写完成。支持的文件后缀包括 mp3、m4a、aac、wav、flac、ogg、opus、mp4、mkv、webm、mov、flv。
 
 ### `POST /api/asr/jobs`
 
-从 B 站视频音轨或允许的音频 URL 创建任务。JSON 字段包括：
+从 B 站独立音轨或允许的音频 URL 创建后台任务。
 
 ```json
 {
   "source": "bilibili",
   "bvid": "BV...",
   "cid": 123,
+  "aid": 0,
+  "page": 1,
+  "duration": 0,
+  "bangumi": false,
+  "title": "",
   "language": "auto",
   "model": "",
   "translateTo": "",
   "translateModel": "",
   "summary": false,
+  "prompt": "",
+  "skipSponsor": false,
   "skipSilence": false,
-  "skipSponsor": false
+  "silenceDb": -32,
+  "silenceMin": 0.8
 }
 ```
 
-`source` 也可以是 `url`，此时必须提供通过服务端 URL 校验的 `url`。成功响应返回任务对象和 `id`；任务状态通过下面的接口查询。
+`source` 可以是 `bilibili` 或 `url`。`url` 必须通过服务端允许主机和公网地址校验。B 站任务要求同时提供 `bvid` 和 `cid`。接口只创建任务，返回对象中的 `status` 通常是 `queued` 或 `running`。
 
-### `GET /api/asr/jobs?limit=50`
+### `POST /api/asr/batch`
 
-返回最近任务列表。列表结果会省略 `segments` 和 `translatedSegments` 数组，并附带 `hasSegments` / `hasSummary` 标记；完整字幕段需要读取任务详情。
+为合集、系列或收藏夹批量创建 ASR 任务。JSON 字段包括 `kind`（season、series、fav）、`id`、`mid`、`limit`（1 至 50）、`language`、`model`、`translateTo`、`translateModel`、`summary` 和 `title`。返回 `count`、`total`、`truncated` 以及每一集的 `jobId`。
 
-### `GET /api/asr/jobs/{job_id}`
+### 任务查询与控制
 
-返回完整任务详情，包括 `result.segments`、可选的 `result.translatedSegments`、`result.summary`、`result.summaryModel`、`result.translationModel`、转写模型信息、`summaryError` 和 `translationError`。摘要或翻译失败不会使已经完成的字幕变成失败。
+- `GET /api/asr/jobs?limit=50`：返回最近任务。列表中的 `result` 省略字幕数组，并始终带 `hasSegments` 和 `hasSummary` 布尔标记。
+- `GET /api/asr/jobs/{job_id}`：返回完整任务，包括 `result.segments`、`result.translatedSegments`、摘要、模型和错误字段。
+- `POST /api/asr/jobs/{job_id}/cancel`：取消排队或运行中的任务，返回 `{"ok": true|false}`。
+- `DELETE /api/asr/jobs/{job_id}`：删除任务、生成的字幕、保留音频和上传到临时目录的源文件。
+- `GET /api/asr/jobs/{job_id}/events`：SSE 进度流，事件名为 `progress` 和 `done`。
+- `GET /api/asr/jobs/{job_id}/subtitle?format=srt&translated=0`：下载 srt、vtt、ass、txt 或 json 字幕。字幕还没有生成返回 404 `not_ready`。
+- `GET /api/asr/jobs/{job_id}/audio`：仅对已完成且配置了保留音频的 ASR 任务返回 mp3；任务不存在返回 404，任务未完成返回 409 `not_ready`，未保留音频返回 404。
 
-### `POST /api/asr/jobs/{job_id}/cancel`
+### 模型与设置
 
-取消排队或正在运行的任务。完成或失败的任务不能恢复。
+- `GET /api/settings`：返回 `asr` 设置、可用 provider、模型、超时和重试策略。摘要模型字段是 `asr.openai.chatModel`，翻译模型字段是 `asr.translate.model`。
+- `POST /api/settings/asr`：保存 ASR、摘要、翻译 provider 和模型配置。密钥传空字符串表示不修改，显式传 null 才清空；响应返回掩码后的密钥。
+- `POST /api/settings/asr/test`：只探测本地引擎条件，不发网络请求。
+- `GET /api/asr/openai/models`：读取已保存 OpenAI 兼容配置的 `/v1/models`。
+- `POST /api/asr/openai/models`：临时读取指定 `baseUrl` 和 `apiKey` 的 `/v1/models`，不会保存配置。
+- `GET /api/asr/translate/models?refresh=1`：读取当前翻译 provider 的模型列表。
+- `GET /api/asr/local-models`、`POST /api/asr/local-models/download`、`GET /api/asr/local-models/jobs/{job_id}`：查询、下载和轮询本地模型。
 
-### `DELETE /api/asr/jobs/{job_id}`
+## 视频、音频和播放接口
 
-删除任务及其关联的临时数据。
+- `GET /api/video/{bvid}?p=1`：视频详情。
+- `GET /api/video/{bvid}/formats`：列出 DASH 视频/音频流和 progressive 流。`cid` 可选；`sizes=1`（默认）会进行 Range 大小探测，`sizes=0` 只返回估算值。
+- `GET /api/video/{bvid}/audio`：返回最佳音频的元数据和签名播放 URL，不直接返回音频文件。没有音频时返回 404 `no_audio`。
+- `GET /api/video/{bvid}/stream?type=audio|video|video-only`：302 重定向到签名播放 URL。DASH 视频无法提供 muxed 流时返回 409 `needs_merge`，应创建下载任务。
+- `GET /api/video/{bvid}/progressive`：返回单文件 progressive MP4 的 JSON 元数据和签名 URL。
+- `GET /api/video/{bvid}/playurl`：播放地址信息。
+- `GET /api/video/{bvid}/mpd`：MPD 播放描述。
+- `GET /api/video/{bvid}/danmaku`、`/comments`、`/subtitles`、`/sponsor`、`/silence`：弹幕、评论、字幕和跳过片段接口。
 
-### `GET /api/asr/jobs/{job_id}/events`
+B 站视频返回的播放 URL 使用 `/media/bili` 签名代理；普通媒体 URL 使用 `/media`。播放器会保留 Range、Content-Range 和 Accept-Ranges 响应头。
 
-以 Server-Sent Events 推送任务进度。事件中包含阶段、进度和消息。
+## 下载任务
 
-### `GET /api/asr/jobs/{job_id}/subtitle?format=srt&translated=0`
+### `POST /api/download/jobs`
 
-下载 `srt`、`vtt`、`ass`、`txt` 或 `json` 字幕。`translated=1` 下载译文；没有译文时返回错误。
+单个下载任务字段包括 `bvid`、`cid`、`qn`、`audioQn`、`type`、`title`、`page`、`ep`、`epId`、`bangumi`、`format`、`lang` 和 `aid`。`type` 可选：`video`、`merged`、`vonly`、`audio`、`mixed`、`hls`、`subtitle`、`danmaku`。
 
-### `GET /api/asr/jobs/{job_id}/audio`
+### `POST /api/download/batch`
 
-读取任务保存的音频（如果配置允许保留音频）。
+批量下载可以提交 `items` 数组，或提交 `kind`（season、series、fav）、`id`、`mid`、`limit`。公共字段包括 `qn`、`audioQn` 和 `type`。返回 `count`、`total`、`truncated` 和 `jobs`。
 
-## 模型与设置接口
+- `GET /api/download/jobs?limit=50`：任务列表；完成任务带 `downloadUrl`。
+- `GET /api/download/jobs/{job_id}`：任务详情；完成任务带 `downloadUrl`。
+- `POST /api/download/jobs/{job_id}/cancel`：取消任务。
+- `DELETE /api/download/jobs/{job_id}`：删除任务及已经生成的文件。
+- `GET /api/download/jobs/{job_id}/file`：下载完成文件。任务未完成返回 409 `not_ready`，文件被删除返回 404 `missing`。
 
-### `GET /api/settings`
+## 媒体、认证外的系统接口
 
-返回 ASR 设置、可用引擎和模型目录。界面将三种用途分开显示：
+- `GET /api/health`：服务、ffmpeg 和 ASR provider 状态。
+- `GET /api/system/storage`：数据目录、数据库和可清理范围的统计。
+- `POST /api/system/clear`：按 `scopes` 清理 history、search、favorites、downloads、subtitles、jobs、cache。
+- `POST /api/system/reset-settings`、`/reset-webview`、`/factory-reset`：重置设置、B 站登录态或全部本地数据。
+- `GET/POST/DELETE /api/history`、`GET/POST/DELETE /api/favorites`：本地历史和收藏。
 
-- **转写模型**：把音频转换为字幕，例如本地模型、讯飞或 OpenAI 兼容 ASR 模型。
-- **摘要与章节模型**：根据字幕生成摘要、要点和章节。配置字段是 `asr.openai.chatModel`，实际使用模型会回写到任务的 `summaryModel`。
-- **翻译模型**：只在任务指定目标语言时生成译文，字段是 `asr.translate.model`；实际使用模型会回写到 `translationModel`。OpenAI 兼容 provider 必须配置此模型 ID，不会借用摘要模型。
+## CLI
 
-摘要使用主 OpenAI Key 时走 `BILIDOCK_OPENAI_BASE_URL` 和 `BILIDOCK_OPENAI_CHAT_MODEL`；没有主 Key 时，B 站模式会从 Index-Translate 自动选择摘要模型，OpenAI provider 则复用其 API 凭据但仍使用独立的 `openai_chat_model`。两种情况都不复用 `translate_model`。翻译请求使用独立的翻译模型；如填写了翻译专用地址或 Key，则优先使用该配置，否则回退到主 OpenAI 地址和 Key。
+CLI 入口是 `backend/app/cli.py`。它优先读取 `--token`、`BILIDOCK_APP_TOKEN`，然后读取 `BILIDOCK_DATA_DIR/app.token`。除 `health` 外均使用 `X-BiliDock-App-Token`：
 
-返回的 `asr.openai.timeout` 默认 300 秒，`asr.translate.timeout` 默认 120 秒；两者都可在设置页面修改，也可通过环境变量 `BILIDOCK_OPENAI_TIMEOUT` 和 `BILIDOCK_TRANSLATE_TIMEOUT` 设置。OpenAI 转写连接建立超时为 30 秒，对话请求（包括 OpenAI 兼容翻译）为 20 秒，Index-Translate 和免 Key 直连 provider 为 15 秒；模型发现连接建立超时为 10 秒。其他在线 ASR provider 默认请求上限为 120 秒、连接上限为 15 秒；讯飞 WebSocket 建连超时为 20 秒，结束帧后的等待上限为 30 秒。
+```bash
+PYTHONPATH=backend BILIDOCK_URL=http://127.0.0.1:8088 BILIDOCK_DATA_DIR=./data \
+  .venv/bin/python -m app.cli formats BV... --json
+```
 
-### `POST /api/settings/asr`
+`asr` 命令默认等待最多 7200 秒；`download` 默认等待最多 3600 秒。`--wait=false` 只创建任务并立即输出任务对象。
 
-保存 ASR 引擎、转写模型、OpenAI 兼容地址与摘要模型、翻译 provider / 模型 / 地址 / Key 和 timeout。保存后立即生效；Key 在响应中只返回掩码。
-
-### `POST /api/asr/openai/models` 与 `GET /api/asr/openai/models`
-
-读取 OpenAI 兼容服务的 `/v1/models`。POST 可临时传 `baseUrl` 和 `apiKey`，不会保存；GET 使用已保存配置。请求固定最多等待 20 秒，连接建立最多 10 秒。
-
-### `GET /api/asr/translate/models`
-
-读取 B 站 Index-Translate 可用模型和自动推荐（可用 `?refresh=1` 强制刷新）；OpenAI 兼容 provider 返回已配置的独立翻译模型；其他 provider 返回其固定 provider 信息。
-
-## 超时、重试和失败处理
-
-- ASR 上传、OpenAI 兼容 ASR、在线 ASR 和模型发现没有整任务自动重试；任务没有可修改的重试次数设置。
-- B 站 Index-Translate 和 OpenAI 兼容翻译批次最多请求 2 次。Index-Translate 失败后按段降级；免 Key 直连 provider 在批量请求失败时也会按段兜底。OpenAI 兼容批次失败后不逐条重试。最终无法翻译的条目保留原文。
-- 摘要只请求 1 次；摘要失败会在 `summaryError` 中显示，字幕和译文仍然保留。
-- timeout 是单次网络请求上限，不是整个任务上限。
-
-更多字段和非 ASR 路由请以运行实例的 `/openapi.json` 为准。
+更多接口和精确 schema 请以运行实例的 `/openapi.json` 为准。
