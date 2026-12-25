@@ -60,6 +60,12 @@ class FakeSubprocess:
     def __init__(self, popen) -> None:
         self.Popen = popen
 
+    def run(self, *_args, **_kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"streams":[{"codec_type":"video","duration":"10"},{"codec_type":"audio","duration":"10"}],"format":{"duration":"10"}}',
+        )
+
 
 class FakeCastService:
     def __init__(
@@ -354,12 +360,13 @@ def test_mixed_download_uses_safe_external_stream_helper(settings, store, ctx, m
 
     async def fake_download(url, destination, *, headers, max_redirects, on_progress):
         requested.append({"url": url, "headers": headers, "max_redirects": max_redirects})
-        destination.write_bytes(b"v" * 2048)
+        destination.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"v" * 2036)
         on_progress(2048)
         return 2048
 
     monkeypatch.setattr(downloads, "_fetch_progressive", fake_progressive)
     monkeypatch.setattr(downloads_module, "_download_external_file", fake_download)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
     result = downloads._run_mixed(ctx, {}, "BV1xx411c7mD", 123, 80, "测试视频", 1, False)
 
     assert requested == [
@@ -374,6 +381,53 @@ def test_mixed_download_uses_safe_external_stream_helper(settings, store, ctx, m
     ]
     assert result["transcoded"] is False
     assert Path(result["path"]).stat().st_size == 2048
+
+
+def test_ffmpeg_download_refreshes_playurl_after_first_failure(settings, store, ctx, monkeypatch):
+    calls: list[int] = []
+    downloads = Downloads(settings, None, store, None)
+    install_ffmpeg(monkeypatch)
+    monkeypatch.setattr(downloads_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
+
+    async def flaky_playurl(*_args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("temporary playurl failure")
+        return {"dash": False, "durl": [{"rawUrl": "https://upos-sz.bilivideo.com/v.mp4", "quality": 80}]}
+
+    monkeypatch.setattr(downloads, "_fetch_playurl", flaky_playurl)
+    result = downloads._run(ctx, {"bvid": "BV1", "cid": 1, "qn": 80, "type": "vonly", "title": "retry"})
+    assert result["cached"] is False
+    assert len(calls) == 2
+
+
+def test_media_output_requires_requested_tracks_and_probe_duration(settings, store, tmp_path, monkeypatch):
+    downloads = Downloads(settings, None, store, None)
+    path = tmp_path / "sample.mp4"
+    path.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"0" * 2036)
+    monkeypatch.setattr(
+        downloads_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout='{"streams":[{"codec_type":"video","duration":"3"}],"format":{"duration":"3"}}',
+        ),
+    )
+    assert downloads._valid_media_output(path, require_video=True, require_audio=False)
+    assert not downloads._valid_media_output(path, require_video=True, require_audio=True)
+
+
+def test_media_output_rejects_missing_ffprobe(settings, store, tmp_path, monkeypatch):
+    downloads = Downloads(settings, None, store, None)
+    path = tmp_path / "sample.mp4"
+    path.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"0" * 2036)
+
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("ffprobe")
+
+    monkeypatch.setattr(downloads_module.subprocess, "run", missing)
+    assert not downloads._valid_media_output(path, require_video=True, require_audio=False)
 
 
 def test_hls_without_cast_provider_reports_clear_error(settings, store, ctx):
@@ -454,6 +508,25 @@ def test_hls_download_reports_remux_failure(settings, store, ctx, monkeypatch, t
     with pytest.raises(RuntimeError, match="m3u8 转存失败"):
         downloads._run_hls(ctx, {}, "BV1", 1, 80, "测试视频", 1)
     assert not workdir.exists()
+
+
+def test_hls_download_retries_after_cast_failure(settings, store, ctx, monkeypatch, tmp_path, offline):
+    install_ffmpeg(monkeypatch)
+    workdir = tmp_path / "cast-dl" / "BV1.1.80"
+    attempts = {"count": 0}
+
+    class FlakyCast(FakeCastService):
+        async def ensure(self, bvid, cid, qn, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("temporary CDN failure")
+            return await super().ensure(bvid, cid, qn, **kwargs)
+
+    cast = FlakyCast(workdir)
+    downloads = Downloads(settings, None, store, None, cast_provider=lambda: cast)
+    result = downloads._run_hls(ctx, {}, "BV1", 1, 80, "测试视频", 1)
+    assert result["cached"] is False
+    assert attempts["count"] == 2
 
 
 def test_local_playlist_normalises_segment_paths(settings, store, tmp_path):

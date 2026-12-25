@@ -470,8 +470,9 @@ def test_hls_download_skips_capture_when_file_already_exists(settings, store, mo
     workdir = tmp_path / "cast-dl"
     cast = _FakeCast(workdir)
     downloads = Downloads(settings, None, store, None, cast_provider=lambda: cast)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
     target = Path(settings.download_dir) / "标题-BV1xx411c7mD-hls-80.mp4"
-    target.write_bytes(b"0" * 2048)
+    target.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"0" * 2036)
 
     result = downloads._run_hls(ctx, {}, "BV1xx411c7mD", 1, 80, "标题", 1)
 
