@@ -47,7 +47,7 @@ _FFMPEG_RECONNECT_ARGS = [
     "5",
     "-rw_timeout",
     "30000000",
-    "-http_seekable",
+    "-seekable",
     "0",
 ]
 

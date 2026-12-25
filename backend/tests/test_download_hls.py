@@ -402,6 +402,12 @@ def test_ffmpeg_download_refreshes_playurl_after_first_failure(settings, store, 
     assert len(calls) == 2
 
 
+def test_ffmpeg_input_uses_supported_seekable_option():
+    args = downloads_module._ffmpeg_input_args("https://cdn.example.com/video.m4s", "User-Agent: test\r\n")
+    assert args[args.index("-seekable") + 1] == "0"
+    assert "-http_seekable" not in args
+
+
 def test_media_output_requires_requested_tracks_and_probe_duration(settings, store, tmp_path, monkeypatch):
     downloads = Downloads(settings, None, store, None)
     path = tmp_path / "sample.mp4"
