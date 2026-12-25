@@ -24,6 +24,13 @@ PipePipe-main
 .env
 .env.*
 **/secret.key
+**/*.key
+**/.npmrc
+**/.yarnrc*
+**/*credentials*
+**/*.pem
+**/*.p12
+**/*.pfx
 
 .git
 .github

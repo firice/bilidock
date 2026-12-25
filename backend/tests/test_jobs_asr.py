@@ -616,6 +616,77 @@ class TestAsrHelpers:
             path.unlink(missing_ok=True)
         assert closed == [True]
 
+    def test_safe_download_accepts_complete_200_response_with_redundant_content_range(self, monkeypatch):
+        body = b"\x00\x01complete mcdn audio"
+        closed = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {
+                "content-length": str(len(body)),
+                "content-range": f"bytes 0-{len(body) - 1}/{len(body)}",
+            }
+
+            def iter_bytes(self, _chunk_size):
+                yield body
+
+            def close(self):
+                closed.append(True)
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        path = safe_download_to_temp(
+            "https://xy222x73x154x180xy.mcdn.bilivideo.cn/audio.m4s",
+            allowed_hosts=("bilivideo.cn",),
+            require_audio_stream=False,
+        )
+        try:
+            assert path.read_bytes() == body
+        finally:
+            path.unlink(missing_ok=True)
+        assert closed == [True]
+
+    @pytest.mark.parametrize("content_range", ["bytes 1-6/7", "bytes 0-5/7", "garbage"])
+    def test_safe_download_rejects_partial_or_malformed_200_content_range(self, monkeypatch, content_range):
+        body = b"partial"
+        closed = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-length": str(len(body)), "content-range": content_range}
+
+            def iter_bytes(self, _chunk_size):
+                yield body
+
+            def close(self):
+                closed.append(True)
+
+        class FakeClient:
+            def build_request(self, method, url, headers=None):
+                return httpx.Request(method, url, headers=headers or {})
+
+            def send(self, _request, stream=False):
+                return FakeResponse()
+
+            def close(self):
+                return None
+
+        monkeypatch.setattr(asr_engine, "_resolve_public_ip", lambda *_args, **_kwargs: "93.184.216.34")
+        monkeypatch.setattr(asr_engine, "_download_client", lambda *_args, **_kwargs: FakeClient())
+        with pytest.raises(AudioExtractionError, match="冲突的范围"):
+            safe_download_to_temp("https://media.example/audio.m4a", allowed_hosts=("media.example",))
+        assert closed == [True]
+
     @pytest.mark.parametrize(
         "headers,body,expected",
         [

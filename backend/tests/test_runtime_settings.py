@@ -106,7 +106,10 @@ def test_null_resets_to_env_default(settings: Settings, store):
 def test_secrets_are_masked_and_round_trip_keeps_them(settings: Settings, store):
     runtime_settings.save_overrides(
         store,
-        {"openai": {"apiKey": "sk-abcdefghijklmnop"}, "xfyun": {"apiKey": "1234567890abcdef"}},
+        {
+            "openai": {"apiKey": "sk-abcdefghijklmnop"},
+            "xfyun": {"apiKey": "1234567890abcdef", "apiSecret": "xfyun-secret-abcdefghijklmnop"},
+        },
     )
     described = runtime_settings.describe(settings, store)
     assert described["openai"]["hasKey"] is True
@@ -115,6 +118,7 @@ def test_secrets_are_masked_and_round_trip_keeps_them(settings: Settings, store)
     assert "abcdefghijklmnop" not in described["openai"]["apiKey"]
     assert described["xfyun"]["hasCredentials"] is True
     assert "1234567890abcdef" not in json.dumps(described, ensure_ascii=False)
+    assert "xfyun-secret-abcdefghijklmnop" not in json.dumps(described, ensure_ascii=False)
 
     runtime_settings.save_overrides(store, {"openai": {"apiKey": described["openai"]["apiKey"]}})
     assert runtime_settings.resolve(settings, store).openai_api_key == "sk-abcdefghijklmnop"

@@ -118,9 +118,9 @@ def test_compose_exposes_the_host_port():
         "BILIDOCK_TRANSLATE_TIMEOUT",
     ):
         assert key in service["environment"]
-    assert service["environment"]["BILIDOCK_XFYUN_APP_ID"] == "${BILIDOCK_XFYUN_APP_ID:-100IME}"
-    assert service["environment"]["BILIDOCK_XFYUN_API_KEY"].startswith("${BILIDOCK_XFYUN_API_KEY:-")
-    assert service["environment"]["BILIDOCK_XFYUN_API_SECRET"].startswith("${BILIDOCK_XFYUN_API_SECRET:-")
+    assert service["environment"]["BILIDOCK_XFYUN_APP_ID"] == "${BILIDOCK_XFYUN_APP_ID:-}"
+    assert service["environment"]["BILIDOCK_XFYUN_API_KEY"] == "${BILIDOCK_XFYUN_API_KEY:-}"
+    assert service["environment"]["BILIDOCK_XFYUN_API_SECRET"] == "${BILIDOCK_XFYUN_API_SECRET:-}"
 
 
 def test_compose_build_override_only_changes_image_and_build():
@@ -157,6 +157,9 @@ def test_default_cross_origin_policy_is_restricted():
     settings = Settings(data_dir=ROOT / ".test-data")
     assert settings.cors_origins == ""
     assert settings.trust_proxy_headers is False
+    assert settings.xfyun_app_id == ""
+    assert settings.xfyun_api_key == ""
+    assert settings.xfyun_api_secret == ""
     main = (ROOT / "backend" / "app" / "main.py").read_text()
     assert 'allow_origins=origins or ["*"]' not in main
 
@@ -167,3 +170,12 @@ def test_auth_is_enabled_in_docker_examples():
     assert "BILIDOCK_AUTH_DISABLED=false" in env_example
     assert "BILIDOCK_AUTH_DISABLED` | `false`" in readme
     assert "API 认证默认开启" in readme
+
+
+def test_docker_context_excludes_local_credentials_and_cache_is_minimal():
+    dockerignore = (ROOT / ".dockerignore").read_text()
+    for pattern in ("**/*.key", "**/.npmrc", "**/.yarnrc*", "**/*credentials*", "**/*.pem", "**/*.p12", "**/*.pfx"):
+        assert pattern in dockerignore
+    workflow = (ROOT / ".github" / "workflows" / "docker.yml").read_text()
+    assert "cache-to: type=gha,mode=min" in workflow
+    assert "cache-to: type=gha,mode=max" not in workflow

@@ -41,7 +41,7 @@ docker compose up -d
 open http://127.0.0.1:3090
 ```
 
-数据默认落在仓库目录下的 `./data`，换机器时把整个目录拷过去即可；
+数据默认落在仓库目录下的 `./data`，换机器时把整个目录拷过去即可。`./data` 和 `.env` 可能包含应用令牌、密钥、B 站 Cookie、任务文件和字幕，只应放在受限权限目录；备份或迁移时不要把它们上传到仓库、镜像构建上下文或公共网盘。
 宿主机端口默认只绑定到 `127.0.0.1`，可以在 `.env` 里用 `BILIDOCK_HOST_PORT` 改。
 需要从其他设备访问时，请通过反向代理提供 HTTPS，并按需调整端口绑定。
 
@@ -93,7 +93,7 @@ make lint
 | `BILIDOCK_ASR_WORKERS` | `1` | 后台 ASR 并发任务数 |
 | `BILIDOCK_ASR_MAX_UPLOAD_MB` | `512` | 音频上传大小上限 |
 | `BILIDOCK_ASR_KEEP_AUDIO` | `false` | 是否保留任务音频 |
-| `BILIDOCK_XFYUN_APP_ID` | 官方 Demo | 讯飞 APPID，可替换为自己的凭据 |
+| `BILIDOCK_XFYUN_APP_ID` | 空 | 讯飞 APPID；必须通过 `.env` 或设置页配置自己的凭据 |
 | `BILIDOCK_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容服务地址 |
 | `BILIDOCK_OPENAI_API_KEY` | 空 | 用 OpenAI 兼容服务时需要 |
 | `BILIDOCK_OPENAI_ASR_MODEL` | `whisper-1` | OpenAI 兼容转写模型 |

@@ -62,6 +62,7 @@ _REQUEST_HEADER_BLOCKLIST = {
     "proxy-connection",
 }
 _FULL_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+_COMPLETE_CONTENT_RANGE_RE = re.compile(r"^bytes\s+0-(\d+|\*)/(\d+)$", re.IGNORECASE)
 _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="asr-dns")
 
 
@@ -419,6 +420,26 @@ def _parse_full_content_range(value: str | None) -> tuple[int, int, int] | None:
     return start, end, total
 
 
+def _parse_complete_200_content_range(value: str | None) -> int | None:
+    """Return the total size for a 200 response that describes its full body.
+
+    Some Bilibili mcdn edges attach a redundant Content-Range header to a
+    normal 200 response. Accept only a range that starts at zero and either
+    ends at total - 1 or uses a wildcard end; partial or malformed ranges
+    remain errors.
+    """
+    if value is None:
+        return None
+    match = _COMPLETE_CONTENT_RANGE_RE.fullmatch(str(value).strip())
+    if not match:
+        raise AudioExtractionError("音频服务器返回了冲突的范围信息")
+    end_text, total_text = match.groups()
+    total = int(total_text)
+    if total <= 0 or (end_text != "*" and int(end_text) != total - 1):
+        raise AudioExtractionError("音频服务器返回了冲突的范围信息")
+    return total
+
+
 def safe_download_to_temp(
     src: str,
     headers: dict[str, str] | None = None,
@@ -522,8 +543,7 @@ def safe_download_to_temp(
                 content_range = response.headers.get("content-range")
                 expected_range_length: int | None = None
                 if status == 200:
-                    if content_range is not None:
-                        raise AudioExtractionError("音频服务器返回了冲突的范围信息")
+                    expected_range_length = _parse_complete_200_content_range(content_range)
                 elif status == 206:
                     parsed_range = _parse_full_content_range(content_range)
                     if parsed_range is None:
