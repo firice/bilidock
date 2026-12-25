@@ -93,7 +93,7 @@ make lint
 | `BILIDOCK_ASR_WORKERS` | `1` | 后台 ASR 并发任务数 |
 | `BILIDOCK_ASR_MAX_UPLOAD_MB` | `512` | 音频上传大小上限 |
 | `BILIDOCK_ASR_KEEP_AUDIO` | `false` | 是否保留任务音频 |
-| `BILIDOCK_XFYUN_APP_ID` | 空 | 讯飞 APPID；必须通过 `.env` 或设置页配置自己的凭据 |
+| `BILIDOCK_XFYUN_APP_ID` | 官方 Demo（100IME） | 讯飞 APPID；可替换为自己的凭据 |
 | `BILIDOCK_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容服务地址 |
 | `BILIDOCK_OPENAI_API_KEY` | 空 | 用 OpenAI 兼容服务时需要 |
 | `BILIDOCK_OPENAI_ASR_MODEL` | `whisper-1` | OpenAI 兼容转写模型 |

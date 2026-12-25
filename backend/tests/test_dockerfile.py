@@ -118,9 +118,15 @@ def test_compose_exposes_the_host_port():
         "BILIDOCK_TRANSLATE_TIMEOUT",
     ):
         assert key in service["environment"]
-    assert service["environment"]["BILIDOCK_XFYUN_APP_ID"] == "${BILIDOCK_XFYUN_APP_ID:-}"
-    assert service["environment"]["BILIDOCK_XFYUN_API_KEY"] == "${BILIDOCK_XFYUN_API_KEY:-}"
-    assert service["environment"]["BILIDOCK_XFYUN_API_SECRET"] == "${BILIDOCK_XFYUN_API_SECRET:-}"
+    assert service["environment"]["BILIDOCK_XFYUN_APP_ID"] == "${BILIDOCK_XFYUN_APP_ID:-100IME}"
+    assert (
+        service["environment"]["BILIDOCK_XFYUN_API_KEY"]
+        == "${BILIDOCK_XFYUN_API_KEY:-15461402826c8360ebcf1270cbba88e5}"
+    )
+    assert (
+        service["environment"]["BILIDOCK_XFYUN_API_SECRET"]
+        == "${BILIDOCK_XFYUN_API_SECRET:-sH8v2wSSxxHTy1UNf6dFaSqVjlmR7BB}"
+    )
 
 
 def test_compose_build_override_only_changes_image_and_build():
@@ -157,9 +163,9 @@ def test_default_cross_origin_policy_is_restricted():
     settings = Settings(data_dir=ROOT / ".test-data")
     assert settings.cors_origins == ""
     assert settings.trust_proxy_headers is False
-    assert settings.xfyun_app_id == ""
-    assert settings.xfyun_api_key == ""
-    assert settings.xfyun_api_secret == ""
+    assert settings.xfyun_app_id == "100IME"
+    assert settings.xfyun_api_key == "15461402826c8360ebcf1270cbba88e5"
+    assert settings.xfyun_api_secret == "sH8v2wSSxxHTy1UNf6dFaSqVjlmR7BB"
     main = (ROOT / "backend" / "app" / "main.py").read_text()
     assert 'allow_origins=origins or ["*"]' not in main
 

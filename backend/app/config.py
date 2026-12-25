@@ -69,9 +69,9 @@ class Settings(BaseSettings):
     hf_endpoint: str = ""
     hf_token: str = ""
 
-    xfyun_app_id: str = ""
-    xfyun_api_key: str = ""
-    xfyun_api_secret: str = ""
+    xfyun_app_id: str = "100IME"
+    xfyun_api_key: str = "15461402826c8360ebcf1270cbba88e5"
+    xfyun_api_secret: str = "sH8v2wSSxxHTy1UNf6dFaSqVjlmR7BB"
     xfyun_host: str = "100ime-iat-api.xfyun.cn"
     xfyun_chunk_seconds: int = 55
     xfyun_push_delay: float = 0.0
