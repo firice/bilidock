@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import time
+from pathlib import Path
+
+import pytest
+
 from app import cast as cast_mod
 
 
@@ -173,6 +178,127 @@ async def test_segment_endpoint_rejects_bad_extension(app, api):
     sig = signed_key(app.state.settings.secret_key, "BV1xx411c7mD", 1, 80)
     resp = await api.get(f"/api/cast/{key}/evil.sh?sig={sig}")
     assert resp.status_code == 400
+
+
+async def test_segment_endpoint_waits_for_not_yet_ready_file(app, api, monkeypatch):
+    service = app.state.cast
+    key = "BV1xx411c7mD.20.80"
+    workdir = Path(service._root) / key
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    class Proc:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    proc = Proc()
+    path = workdir / "seg00000.ts"
+    service._sessions[key] = {"key": key, "dir": workdir, "proc": proc, "usedAt": time.time()}
+    sleeps = 0
+
+    async def fake_sleep(_seconds):
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps == 1:
+            path.write_bytes(b"segment")
+
+    monkeypatch.setattr(cast_mod.asyncio, "sleep", fake_sleep)
+    sig = cast_mod.signed_key(app.state.settings.secret_key, "BV1xx411c7mD", 20, 80)
+
+    resp = await api.get(f"/api/cast/{key}/seg00000.ts?sig={sig}")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.content == b"segment"
+    assert sleeps >= 1
+    service.close_all()
+
+
+async def test_wait_segment_returns_retryable_404_when_process_is_still_running(settings, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    key = "BV1xx411c7mD.21.80"
+    workdir = Path(service._root) / key
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    class Proc:
+        def poll(self):
+            return None
+
+    service._sessions[key] = {"key": key, "dir": workdir, "proc": Proc(), "usedAt": time.time()}
+
+    with pytest.raises(cast_mod.CastSegmentError) as caught:
+        await service.wait_segment(key, "seg00000.ts", timeout=0)
+
+    assert caught.value.status_code == 404
+    assert caught.value.code == "cast_no_segment"
+    service.close_all()
+
+
+async def test_wait_segment_recovers_partial_file_without_deleting_playlist(settings, monkeypatch, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    key = "BV1xx411c7mD.22.80"
+    workdir = Path(service._root) / key
+    workdir.mkdir(parents=True, exist_ok=True)
+    playlist = workdir / "index.m3u8"
+    playlist.write_text("#EXTM3U\n#EXTINF:4,\nseg00000.ts\n", encoding="utf-8")
+    segment = workdir / "seg00000.ts"
+    segment.write_bytes(b"partial")
+
+    class Proc:
+        def __init__(self, code):
+            self.returncode = code
+            self.stderr = None
+            self.killed = False
+            self.waited = False
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return self.returncode
+
+    old_proc = Proc(1)
+    replacement_proc = Proc(0)
+    service._sessions[key] = {
+        "key": key,
+        "dir": workdir,
+        "proc": old_proc,
+        "qn": 80,
+        "label": "1080P 高清",
+        "codec": "avc1",
+        "duration": 10,
+        "videoCandidates": ["https://cdn.example.com/v80.m4s"],
+        "videoCandidateIndex": 0,
+        "epId": 0,
+        "bangumi": False,
+        "usedAt": time.time(),
+    }
+
+    async def fake_playurl(bvid, cid, **kwargs):
+        return _dash_payload()
+
+    def fake_popen(cmd, **kwargs):
+        assert any("append_list" in item for item in cmd)
+        assert "-start_number" in cmd
+        segment.write_bytes(b"complete")
+        return replacement_proc
+
+    service._playurl = fake_playurl
+    monkeypatch.setattr(cast_mod.subprocess, "Popen", fake_popen)
+
+    result = await service.wait_segment(key, "seg00000.ts", timeout=0.2)
+
+    assert result == segment
+    assert segment.read_bytes() == b"complete"
+    assert playlist.read_text(encoding="utf-8") == "#EXTM3U\n#EXTINF:4,\nseg00000.ts\n"
+    assert old_proc.waited is True
+    service.close_all()
+    assert not workdir.exists()
 
 
 async def test_cast_options_reports_upstream_error(app, api, monkeypatch):

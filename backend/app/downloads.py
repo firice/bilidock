@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +25,7 @@ from .cast import CastService
 from .config import Settings
 from .jobs import JobCancelled, JobContext, JobManager
 from .media_token import ALLOWED_MEDIA_HOSTS
+from .resumable import ResumeMetadata, discard_metadata, flush_metadata, load_metadata, reset_part, sidecar_path
 from .store import Store
 from .url_security import resolve_public_host
 
@@ -34,6 +37,15 @@ MAX_TITLE_BYTES = 200
 _MAX_EXTERNAL_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_EXTERNAL_REDIRECTS = 3
 _EXTERNAL_CHUNK_SIZE = 262144
+
+# Range downloads are intentionally reserved for larger known-size streams.
+# Small files keep the old single-connection path, which avoids extra requests
+# and preserves behaviour for servers with incomplete Range implementations.
+RESUMABLE_MIN_SIZE = 8 * 1024 * 1024
+RESUMABLE_CHUNK_SIZE = 4 * 1024 * 1024
+RESUMABLE_MAX_CONCURRENCY = 4
+RESUMABLE_MAX_RETRIES = 2
+RESUMABLE_FREE_MARGIN = 8 * 1024 * 1024
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _FFMPEG_RECONNECT_ARGS = [
     "-reconnect",
@@ -99,6 +111,13 @@ def _stream_candidates(stream: dict[str, Any] | None) -> list[str]:
         return []
     urls = [stream.get("rawUrl"), *(stream.get("rawBackupUrls") or [])]
     return list(dict.fromkeys(str(url).strip() for url in urls if str(url or "").strip()))
+
+
+def _resumable_stream_key(bvid: str, cid: int, qn: int, stream: dict[str, Any]) -> str:
+    """Return a stable identity that excludes expiring signed URL queries."""
+
+    identity = f"mixed:{bvid}:{int(cid)}:{int(qn)}:{stream.get('quality') or qn}:{stream.get('format') or 'mp4'}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
 
 
 def _external_headers(headers: dict[str, str] | None) -> dict[str, str]:
@@ -196,6 +215,304 @@ async def _download_external_file(
     except Exception:
         if destination_touched:
             destination.unlink(missing_ok=True)
+        raise
+
+
+class _RangeUnsupported(RuntimeError):
+    """The origin ignored a Range request and returned a complete response."""
+
+
+async def _open_external_response(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 60.0,
+    max_redirects: int = _MAX_EXTERNAL_REDIRECTS,
+) -> tuple[httpx.AsyncClient, httpx.Response]:
+    """Open one validated media response, following only safe redirects."""
+
+    current = str(url).strip()
+    redirects = 0
+    request_headers = _external_headers(headers)
+    request_headers.update({str(key): str(value) for key, value in (extra_headers or {}).items()})
+    request_timeout = max(0.1, min(float(timeout), 900.0))
+    while True:
+        parts, ip = await resolve_public_host(current, allowed_hosts=ALLOWED_MEDIA_HOSTS)
+        client = _pinned_client(parts, ip, request_timeout)
+        response: httpx.Response | None = None
+        try:
+            request = client.build_request("GET", current, headers=request_headers)
+            # A caller or client cookie jar must never add browser credentials to
+            # a media request.  Keep this defence in the Range path as well.
+            for key in list(request.headers):
+                if key.casefold() in {"cookie", "origin"}:
+                    del request.headers[key]
+            response = await client.send(request, stream=True)
+            status = response.status_code
+            if status in _REDIRECT_STATUS_CODES:
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("直链服务器重定向缺少目标")
+                redirects += 1
+                if redirects > max_redirects:
+                    raise RuntimeError("直链服务器重定向次数过多")
+                await response.aclose()
+                await client.aclose()
+                current = urljoin(current, location)
+                continue
+            return client, response
+        except Exception:
+            try:
+                if response is not None:
+                    await response.aclose()
+            finally:
+                await client.aclose()
+            raise
+
+
+def _content_range(
+    value: str | None,
+    *,
+    start: int,
+    end: int,
+    total_size: int,
+) -> int:
+    match = re.fullmatch(r"\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*", str(value or ""), re.IGNORECASE)
+    if match is None:
+        raise RuntimeError("Range 响应缺少有效 Content-Range")
+    actual_start, actual_end = int(match.group(1)), int(match.group(2))
+    actual_total = match.group(3)
+    if actual_start != start or actual_end != end:
+        raise RuntimeError("Range 响应的 Content-Range 与请求不一致")
+    if actual_total == "*" or int(actual_total) != total_size:
+        raise RuntimeError("Range 响应的总大小与播放地址不一致")
+    return actual_end - actual_start + 1
+
+
+async def _download_range_chunk(
+    url: str,
+    part: Path,
+    *,
+    start: int,
+    end: int,
+    total_size: int,
+    headers: dict[str, str],
+    max_redirects: int,
+) -> bool:
+    """Fetch one exact byte range and write it at its absolute offset.
+
+    ``False`` means the origin returned 200 and ignored Range.  The caller then
+    discards the partial state and safely falls back to a single connection.
+    """
+
+    client, response = await _open_external_response(
+        url,
+        headers=headers,
+        extra_headers={"Range": f"bytes={start}-{end}"},
+        max_redirects=max_redirects,
+    )
+    try:
+        status = int(response.status_code)
+        if status == 200:
+            return False
+        if status != 206:
+            raise RuntimeError(f"直链 Range 下载失败（HTTP {status}）")
+        expected = _content_range(
+            response.headers.get("content-range"),
+            start=start,
+            end=end,
+            total_size=total_size,
+        )
+        announced = response.headers.get("content-length")
+        if announced:
+            try:
+                if int(announced) != expected:
+                    raise RuntimeError("Range 响应的 Content-Length 与请求不一致")
+            except ValueError as exc:
+                raise RuntimeError("Range 响应返回了无效 Content-Length") from exc
+        received = 0
+        with part.open("r+b") as handle:
+            handle.seek(start)
+            async for chunk in response.aiter_bytes(_EXTERNAL_CHUNK_SIZE):
+                received += len(chunk)
+                if received > expected:
+                    raise RuntimeError("Range 响应超过请求的块大小")
+                handle.write(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if received != expected:
+            raise RuntimeError("Range 响应提前结束")
+        return True
+    finally:
+        try:
+            await response.aclose()
+        finally:
+            await client.aclose()
+
+
+async def _download_external_resumable(
+    url: str,
+    part: Path,
+    *,
+    stream_key: str,
+    total_size: int,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = _MAX_EXTERNAL_BYTES,
+    max_redirects: int = _MAX_EXTERNAL_REDIRECTS,
+    chunk_size: int = RESUMABLE_CHUNK_SIZE,
+    max_concurrency: int = RESUMABLE_MAX_CONCURRENCY,
+    max_retries: int = RESUMABLE_MAX_RETRIES,
+    on_progress: Callable[[int], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> int:
+    """Download a known-size direct stream with crash-safe Range resumption."""
+
+    total_size = int(total_size)
+    chunk_size = max(1, int(chunk_size))
+    max_concurrency = max(1, min(int(max_concurrency), 8))
+    max_retries = max(0, min(int(max_retries), 4))
+    if total_size <= 0:
+        raise ValueError("resumable download requires a positive total size")
+    if total_size > min(int(max_bytes), _MAX_EXTERNAL_BYTES):
+        raise RuntimeError("直链下载超过大小限制")
+
+    part = Path(part)
+    metadata = sidecar_path(part)
+    part.parent.mkdir(parents=True, exist_ok=True)
+    state = load_metadata(metadata, stream_key=stream_key, total_size=total_size, chunk_size=chunk_size)
+    try:
+        part_size = part.stat().st_size
+    except OSError:
+        part_size = 0
+    if state is None or part_size > total_size:
+        reset_part(part, metadata)
+        part_size = 0
+        state = ResumeMetadata(str(stream_key), total_size, chunk_size)
+    elif part_size != total_size:
+        # A previously preallocated file was truncated.  The byte offsets are
+        # no longer trustworthy, so retain the stream identity but restart its
+        # block list.
+        state.completed_chunks.clear()
+
+    try:
+        try:
+            free = shutil.disk_usage(part.parent).free
+        except OSError:
+            free = total_size + RESUMABLE_FREE_MARGIN
+        needed = max(0, total_size - part_size)
+        if free < needed + RESUMABLE_FREE_MARGIN:
+            raise RuntimeError("磁盘空间不足，无法安全继续直链下载")
+        with part.open("ab") as handle:
+            handle.truncate(total_size)
+        flush_metadata(metadata, state)
+
+        lock = asyncio.Lock()
+
+        def completed_bytes() -> int:
+            return sum(
+                min(chunk_size, total_size - index * chunk_size)
+                for index in state.completed_chunks
+                if index >= 0 and index * chunk_size < total_size
+            )
+
+        def check() -> None:
+            if check_cancelled is not None:
+                check_cancelled()
+
+        check()
+        if on_progress is not None:
+            on_progress(completed_bytes())
+
+        chunk_count = state.chunk_count
+        missing = [index for index in range(chunk_count) if index not in state.completed_chunks]
+        if not missing:
+            if part.stat().st_size != total_size:
+                raise RuntimeError("断点文件大小不完整")
+            return total_size
+
+        async def fetch(index: int) -> bool:
+            start = index * chunk_size
+            end = min(total_size - 1, start + chunk_size - 1)
+            for attempt in range(max_retries + 1):
+                check()
+                try:
+                    supported = await _download_range_chunk(
+                        url,
+                        part,
+                        start=start,
+                        end=end,
+                        total_size=total_size,
+                        headers=headers or {},
+                        max_redirects=max_redirects,
+                    )
+                    if not supported:
+                        raise _RangeUnsupported()
+                    return True
+                except _RangeUnsupported:
+                    raise
+                except Exception:
+                    check()
+                    if attempt >= max_retries:
+                        raise
+                    await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
+            return False
+
+        async def mark_complete(index: int) -> None:
+            async with lock:
+                state.completed_chunks.add(index)
+                flush_metadata(metadata, state)
+                done = completed_bytes()
+            if on_progress is not None:
+                on_progress(done)
+
+        # Probe one block first.  This prevents a server that ignores Range
+        # from receiving several full-body requests before fallback is chosen.
+        try:
+            await fetch(missing[0])
+        except _RangeUnsupported:
+            reset_part(part, metadata)
+            actual = await _download_external_file(
+                url,
+                part,
+                headers=headers,
+                max_bytes=max_bytes,
+                max_redirects=max_redirects,
+                on_progress=on_progress,
+            )
+            if actual != total_size:
+                part.unlink(missing_ok=True)
+                raise RuntimeError("直链响应提前结束")
+            discard_metadata(metadata)
+            return actual
+        await mark_complete(missing[0])
+
+        remaining = missing[1:]
+        if remaining:
+            semaphore = asyncio.Semaphore(max_concurrency)
+
+            async def worker(index: int) -> None:
+                async with semaphore:
+                    await fetch(index)
+                    await mark_complete(index)
+
+            tasks = [asyncio.create_task(worker(index)) for index in remaining]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+        if len(state.completed_chunks) != chunk_count or part.stat().st_size != total_size:
+            raise RuntimeError("Range 下载没有完成全部块")
+        flush_metadata(metadata, state)
+        return total_size
+    except BaseException:
+        # This runs for network failure and JobCancelled alike.  The caller can
+        # refresh the signed URL and invoke us again with the same stream key.
+        flush_metadata(metadata, state)
         raise
 
 
@@ -425,13 +742,19 @@ class Downloads:
                 "transcoded": False,
                 "cached": True,
             }
-        out.unlink(missing_ok=True)
-        tmp = Path(self.settings.tmp_dir) / f"dl-{uuid.uuid4().hex[:8]}.mp4"
         headers = {
             "Referer": "https://www.bilibili.com/",
             "User-Agent": self.settings.user_agent,
         }
         expected = int(stream.get("size") or 0)
+        use_resumable = expected >= RESUMABLE_MIN_SIZE
+        stream_key = _resumable_stream_key(bvid, cid, qn, stream) if use_resumable else ""
+        out.unlink(missing_ok=True)
+        tmp = (
+            Path(self.settings.tmp_dir) / f"dl-resume-{stream_key}.mp4"
+            if use_resumable
+            else Path(self.settings.tmp_dir) / f"dl-{uuid.uuid4().hex[:8]}.mp4"
+        )
         candidates = _stream_candidates(stream)
         if not candidates:
             raise RuntimeError("直链下载地址为空")
@@ -462,38 +785,58 @@ class Downloads:
                     last_progress_bytes = done
                     ctx.update(stage="下载中", message=f"已接收 {done // 1048576}MB · {speed:.1f}MB/s")
 
-            await _download_external_file(
-                raw_url,
-                tmp,
-                headers=headers,
-                max_redirects=self.settings.media_proxy_max_redirects,
-                on_progress=progress,
-            )
+            if use_resumable:
+                await _download_external_resumable(
+                    raw_url,
+                    tmp,
+                    stream_key=stream_key,
+                    total_size=expected,
+                    headers=headers,
+                    max_redirects=self.settings.media_proxy_max_redirects,
+                    on_progress=progress,
+                    check_cancelled=ctx.check,
+                )
+            else:
+                await _download_external_file(
+                    raw_url,
+                    tmp,
+                    headers=headers,
+                    max_redirects=self.settings.media_proxy_max_redirects,
+                    on_progress=progress,
+                )
 
         try:
             asyncio.run(grab())
         except JobCancelled:
-            tmp.unlink(missing_ok=True)
+            if not use_resumable:
+                tmp.unlink(missing_ok=True)
             raise
         except Exception as exc:
-            tmp.unlink(missing_ok=True)
+            if not use_resumable:
+                tmp.unlink(missing_ok=True)
             if ctx.cancelled.is_set():
                 raise JobCancelled() from exc
             raise RuntimeError(f"直链下载失败：{exc}") from exc
         if ctx.cancelled.is_set():
-            tmp.unlink(missing_ok=True)
+            if not use_resumable:
+                tmp.unlink(missing_ok=True)
             raise JobCancelled()
         if not tmp.exists() or not self._valid_media_output(tmp, require_video=True, require_audio=True):
             tmp.unlink(missing_ok=True)
+            if use_resumable:
+                discard_metadata(sidecar_path(tmp))
             raise RuntimeError("直链下载失败：文件没有可用的视频轨道")
         ctx.check()
         try:
             shutil.move(str(tmp), str(out))
         except Exception as exc:
-            tmp.unlink(missing_ok=True)
+            if not use_resumable:
+                tmp.unlink(missing_ok=True)
             if ctx.cancelled.is_set():
                 raise JobCancelled() from exc
             raise RuntimeError(f"直链文件写入失败：{exc}") from exc
+        if use_resumable:
+            discard_metadata(sidecar_path(tmp))
         ctx.update(stage="完成", progress=0.99)
         return {
             "path": str(out),

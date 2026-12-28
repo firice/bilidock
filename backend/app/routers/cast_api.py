@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from ..cast import CastError, CastService, parse_key, rewrite_playlist, signed_key
+from ..cast import CastError, CastSegmentError, CastService, parse_key, rewrite_playlist, signed_key
 from ..config import Settings
 
 router = APIRouter(prefix="/api", tags=["cast"])
@@ -99,7 +99,18 @@ async def cast_segment(request: Request, key: str, name: str, sig: str = ""):
     session = service.get(key)
     if not session:
         raise HTTPException(status_code=404, detail={"code": "cast_expired", "message": "投屏会话已结束"})
-    path = session["dir"] / safe
-    if not path.exists():
-        raise HTTPException(status_code=404, detail={"code": "cast_no_segment", "message": "分片还没生成"})
+    try:
+        path = await service.wait_segment(key, safe)
+    except CastSegmentError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+            headers={"Retry-After": "1"},
+        ) from exc
+    except CastError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "cast_segment_failed", "message": str(exc)},
+            headers={"Retry-After": "1"},
+        ) from exc
     return FileResponse(path, media_type=MEDIA_TYPES[suffix], filename=safe)

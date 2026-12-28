@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorCard from '../components/ErrorCard.vue'
-import { api, isAborted } from '../api'
+import { api, isAborted, normalizeDownloadJob } from '../api'
 import { toast } from '../store'
 import { formatBytes, formatDateTime, relativeTime } from '../utils/format'
 
@@ -15,9 +15,12 @@ const updatedAt = ref(0)
 const filter = ref('all')
 const previewId = ref('')
 const busy = ref('')
+const pollError = ref('')
 
 let timer = null
 let controller = null
+let pollInFlight = false
+let pollFailures = 0
 
 const TYPE_LABELS = {
   merged: '合并视频',
@@ -86,10 +89,45 @@ function titleOf(job) {
 }
 
 function percent(job) {
-  if (job.status === 'done') return 100
-  const value = Number(job.progress)
+  const bytes = bytePercent(job)
+  if (bytes !== null) return bytes
+  const value = Number(job.status === 'done' ? 1 : job.mediaProgress ?? job.progress)
   if (!Number.isFinite(value)) return 0
-  return Math.min(100, Math.max(0, Math.round(value * 100)))
+  return Math.min(100, Math.max(0, Math.round((value > 1 ? value / 100 : value) * 100)))
+}
+
+function totalBytes(job) {
+  const value = Number(job && job.totalBytes)
+  return Number.isFinite(value) && value > 0 ? value : null
+}
+
+function downloadedBytes(job) {
+  const value = Number(job && job.downloadedBytes)
+  return Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function speedBytesPerSecond(job) {
+  const value = Number(job && job.speedBytesPerSecond)
+  return Number.isFinite(value) && value > 0 ? value : null
+}
+
+function bytePercent(job) {
+  if (job.status === 'done') return 100
+  const total = totalBytes(job)
+  const downloaded = downloadedBytes(job)
+  if (total === null || downloaded === null) return null
+  return Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)))
+}
+
+function progressDetail(job) {
+  const total = totalBytes(job)
+  const downloaded = downloadedBytes(job)
+  if (total !== null) {
+    const bytes = downloaded === null ? `总计 ${formatBytes(total)}` : `${formatBytes(downloaded)} / ${formatBytes(total)}`
+    const speed = speedBytesPerSecond(job)
+    return speed === null ? bytes : `${bytes} · ${formatBytes(speed)}/s`
+  }
+  return `媒体处理 ${percent(job)}%`
 }
 
 function subText(job) {
@@ -114,21 +152,37 @@ function isAudio(job) {
 }
 
 async function refresh(silent = false) {
-  if (controller) controller.abort()
+  if (silent && pollInFlight) return false
+  if (!silent && controller) controller.abort()
   controller = new AbortController()
+  const activeController = controller
+  pollInFlight = true
   if (!silent) {
     loading.value = true
     error.value = ''
   }
   try {
     const data = await api.downloadJobs({ signal: controller.signal })
-    items.value = Array.isArray(data && data.items) ? data.items : []
+    items.value = Array.isArray(data && data.items) ? data.items.map(normalizeDownloadJob).filter(Boolean) : []
     error.value = ''
+    pollError.value = ''
+    pollFailures = 0
     updatedAt.value = Date.now() / 1000
+    return true
   } catch (err) {
     if (isAborted(err)) return
-    if (!silent) error.value = err.message || '加载下载任务失败'
+    if (silent) {
+      pollFailures += 1
+      pollError.value = `进度同步暂时失败（第 ${pollFailures} 次），将继续重试`
+    } else {
+      error.value = err.message || '加载下载任务失败'
+    }
+    return false
   } finally {
+    if (controller === activeController) {
+      controller = null
+      pollInFlight = false
+    }
     if (!silent) loading.value = false
   }
 }
@@ -136,8 +190,8 @@ async function refresh(silent = false) {
 async function cancelJob(job) {
   busy.value = job.id
   try {
-    await api.cancelDownloadJob(job.id)
-    toast('已请求取消该任务', 'info')
+    const response = await api.cancelDownloadJob(job.id)
+    toast(response && response.ok === false ? '任务已结束，无需取消' : '已请求取消该任务，状态会在下一次同步中更新', 'info')
     await refresh(true)
   } catch (err) {
     if (!isAborted(err)) toast(err.message || '取消失败', 'error')
@@ -172,17 +226,21 @@ async function cancelAll() {
   if (!window.confirm(`取消全部 ${list.length} 个未结束的任务？`)) return
   busy.value = 'all'
   let ok = 0
+  let failed = 0
   for (const job of list) {
     try {
       await api.cancelDownloadJob(job.id)
       ok += 1
     } catch {
-
+      failed += 1
     }
   }
   busy.value = ''
   await refresh(true)
-  toast(ok ? `已请求取消 ${ok} 个任务` : '没有任务被取消', ok ? 'info' : 'error')
+  toast(
+    ok ? `已请求取消 ${ok} 个任务${failed ? `，${failed} 个请求失败` : ''}` : '没有任务被取消',
+    ok ? 'info' : 'error'
+  )
 }
 
 async function clearDone() {
@@ -191,6 +249,7 @@ async function clearDone() {
   if (!window.confirm(`删除全部 ${list.length} 个已完成任务？已生成的文件会一起删除。`)) return
   busy.value = 'clear'
   let ok = 0
+  let failed = 0
   for (const job of list) {
     try {
       await api.deleteDownloadJob(job.id)
@@ -198,12 +257,15 @@ async function clearDone() {
       if (previewId.value === job.id) previewId.value = ''
       ok += 1
     } catch {
-
+      failed += 1
     }
   }
   busy.value = ''
   await refresh(true)
-  toast(ok ? `已清理 ${ok} 个已完成任务` : '清理失败', ok ? 'success' : 'error')
+  toast(
+    ok ? `已清理 ${ok} 个已完成任务${failed ? `，${failed} 个任务清理失败` : ''}` : '清理失败',
+    ok && !failed ? 'success' : ok ? 'info' : 'error'
+  )
 }
 
 function saveFile(job) {
@@ -251,7 +313,7 @@ onMounted(async () => {
 
   timer = setInterval(() => {
     if (document.hidden || loading.value || !activeJobs.value.length) return
-    refresh(true)
+    void refresh(true)
   }, 2500)
 })
 
@@ -311,6 +373,7 @@ onBeforeUnmount(() => {
       <span class="spacer" />
       <span v-if="updatedAt" class="muted small tnum">更新于 {{ relativeTime(updatedAt) }}</span>
     </div>
+    <p v-if="pollError" class="poll-warning muted small" role="status">{{ pollError }}</p>
 
     <ErrorCard v-if="error" :message="error" :retrying="loading" @retry="refresh()" />
 
@@ -344,6 +407,7 @@ onBeforeUnmount(() => {
             <span class="fill" :style="{ width: Math.max(percent(job), 2) + '%' }" />
           </span>
           <span class="pct tnum">{{ percent(job) }}%</span>
+          <span class="progress-detail tnum">{{ progressDetail(job) }}</span>
         </div>
 
         <div class="job-actions">
@@ -599,6 +663,19 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.progress-detail {
+  flex: none;
+  max-width: min(42%, 280px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-caption);
+  color: var(--text-3);
+}
+.poll-warning {
+  margin: -8px 0 0;
+  color: var(--orange, var(--text-3));
 }
 .track {
   flex: 1;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import subprocess
 import threading
@@ -36,10 +37,23 @@ MAX_SESSIONS = 2
 STDERR_TAIL_BYTES = 16 * 1024
 STDERR_READ_BYTES = 4096
 STDERR_ERROR_CHARS = 2000
+SEGMENT_WAIT_TIMEOUT = 3.0
+SEGMENT_POLL_INTERVAL = 0.1
+SEGMENT_STABLE_POLLS = 1
+MAX_SEGMENT_RECOVERIES = 1
 
 
 class CastError(RuntimeError):
     pass
+
+
+class CastSegmentError(CastError):
+    """A segment is not currently servable, but the client may retry."""
+
+    def __init__(self, message: str, *, status_code: int, code: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
 
 
 def _direct_urls(item: dict[str, Any]) -> list[str]:
@@ -360,6 +374,10 @@ class CastService:
         ep_id: int = 0,
         bangumi: bool = False,
         video_candidate_index: int = 0,
+        *,
+        workdir: Path | None = None,
+        preserve_workdir: bool = False,
+        start_number: int = 0,
     ) -> dict[str, Any]:
         try:
             data = await self._playurl(bvid, cid, ep_id=ep_id, bangumi=bangumi)
@@ -399,32 +417,24 @@ class CastService:
                 audio_url = str(audio.get("baseUrl") or audio.get("base_url") or "")
                 single_input = False
             else:
-                direct: list[dict[str, Any]] = []
-                for item in durl:
-                    direct_urls = _direct_urls(item)
-                    if not direct_urls:
-                        continue
-                    video_url = direct_urls[0]
-                    try:
-                        direct_qn = int(item.get("quality") or item.get("id") or qn or 0)
-                    except TypeError, ValueError:
-                        direct_qn = qn
-                    direct_qn = direct_qn or qn
-                direct.append(
-                    {
-                        "qn": direct_qn,
-                        "label": QUALITY_LABELS.get(direct_qn) or (f"{direct_qn}P" if direct_qn else "直链"),
-                        "codec": str(item.get("codecs") or ""),
-                        "url": video_url,
-                        "rawUrl": video_url,
-                        "length": int(item.get("length") or 0),
-                        "candidates": direct_urls,
-                    }
-                )
-                if not direct:
+                item = next((candidate for candidate in durl if _direct_urls(candidate)), None)
+                if item is None:
                     raise CastError("没有可用的直链视频流")
-                qualities = sorted(direct, key=lambda item: int(item.get("qn") or 0), reverse=True)
-                chosen = choose_quality(qualities, qn)
+                direct_urls = _direct_urls(item)
+                try:
+                    direct_qn = int(item.get("quality") or item.get("id") or qn or 0)
+                except TypeError, ValueError:
+                    direct_qn = qn
+                direct_qn = direct_qn or qn
+                chosen = {
+                    "qn": direct_qn,
+                    "label": QUALITY_LABELS.get(direct_qn) or (f"{direct_qn}P" if direct_qn else "直链"),
+                    "codec": str(item.get("codecs") or ""),
+                    "url": direct_urls[0],
+                    "rawUrl": direct_urls[0],
+                    "length": int(item.get("length") or 0),
+                    "candidates": direct_urls,
+                }
                 video_candidates = list(chosen.get("candidates") or _direct_urls(chosen))
                 if not video_candidates:
                     raise CastError("直链播放地址无效")
@@ -440,8 +450,8 @@ class CastService:
                     duration = 0
                 duration = direct_length or duration
                 single_input = True
-        workdir = self._root / key
-        if workdir.exists():
+        workdir = workdir or self._root / key
+        if workdir.exists() and not preserve_workdir:
             shutil.rmtree(workdir, ignore_errors=True)
         workdir.mkdir(parents=True, exist_ok=True)
         headers = f"Referer: https://www.bilibili.com/\r\nUser-Agent: {self.settings.user_agent}\r\nOrigin: https://www.bilibili.com\r\n"
@@ -487,6 +497,17 @@ class CastService:
             "0",
             "-hls_playlist_type",
             "event",
+        ]
+        if preserve_workdir:
+            # Keep completed segments and the event playlist when recovering a
+            # capture.  append_list lets ffmpeg continue that playlist instead
+            # of truncating it while the replacement process starts.
+            cmd += ["-hls_flags", "append_list+temp_file", "-start_number", str(max(0, start_number))]
+        else:
+            # ffmpeg writes a segment to a temporary name and renames it only
+            # after the muxer closes it, so readers never observe a partial TS.
+            cmd += ["-hls_flags", "temp_file"]
+        cmd += [
             "-hls_segment_filename",
             str(workdir / "seg%05d.ts"),
             str(out),
@@ -494,7 +515,8 @@ class CastService:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except OSError as exc:
-            shutil.rmtree(workdir, ignore_errors=True)
+            if not preserve_workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
             raise CastError(f"无法启动 ffmpeg（{self.settings.ffmpeg_bin}）：{exc}") from exc
         stderr_tail = bytearray()
         stderr_lock = threading.Lock()
@@ -525,9 +547,10 @@ class CastService:
             "stderrTail": stderr_tail,
             "stderrLock": stderr_lock,
             "stderrThread": stderr_thread,
+            "segmentRecoveries": 0,
         }
 
-    def _stop(self, session: dict[str, Any]) -> None:
+    def _stop(self, session: dict[str, Any], *, remove_workdir: bool = True) -> None:
         proc = session.get("proc")
         running = False
         if proc:
@@ -562,7 +585,7 @@ class CastService:
             except RuntimeError:
                 pass
         workdir = session.get("dir")
-        if workdir:
+        if remove_workdir and workdir:
             shutil.rmtree(workdir, ignore_errors=True)
 
     def _prune(self) -> None:
@@ -615,6 +638,112 @@ class CastService:
         except CastError:
             self._drop_session(key, session)
             raise
+
+    @staticmethod
+    def _segment_number(name: str) -> int:
+        match = re.fullmatch(r"seg(\d+)\.(?:ts|m4s)", name)
+        return int(match.group(1)) if match else 0
+
+    @staticmethod
+    def _segment_signature(path: Path) -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        if not path.is_file() or stat.st_size <= 0:
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    async def _recover_segment_session(self, key: str, name: str, session: dict[str, Any]) -> dict[str, Any]:
+        """Respawn one failed capture without removing its generated playlist."""
+        async with self._lock:
+            current = self._sessions.get(key)
+            if current is not session:
+                return current or session
+            recoveries = int(session.get("segmentRecoveries") or 0)
+            if recoveries >= MAX_SEGMENT_RECOVERIES:
+                raise CastSegmentError("分片封装失败，请稍后重试", status_code=503, code="cast_segment_failed")
+
+            bvid, cid, qn = parse_key(key)
+            # Stop only the child process.  Its playlist and completed segments
+            # remain available while the replacement process is starting.
+            self._stop(session, remove_workdir=False)
+            try:
+                replacement = await self._spawn(
+                    bvid,
+                    cid,
+                    qn,
+                    key,
+                    ep_id=int(session.get("epId") or 0),
+                    bangumi=bool(session.get("bangumi")),
+                    video_candidate_index=int(session.get("videoCandidateIndex") or 0),
+                    workdir=Path(session["dir"]),
+                    preserve_workdir=True,
+                    start_number=self._segment_number(name),
+                )
+            except Exception:
+                # Keep the old session record and its files for a subsequent
+                # retry or close_all cleanup.  Do not turn a spawn failure into
+                # destructive playlist loss.
+                session["segmentRecoveries"] = recoveries + 1
+                raise
+            replacement["segmentRecoveries"] = recoveries + 1
+            self._sessions[key] = replacement
+            return replacement
+
+    async def wait_segment(self, key: str, name: str, timeout: float | None = None) -> Path:
+        """Wait briefly for a complete segment and recover a dead capture once."""
+        session = self.get(key)
+        if not session:
+            raise CastSegmentError("投屏会话已结束，请重新点击投屏", status_code=404, code="cast_expired")
+
+        timeout = SEGMENT_WAIT_TIMEOUT if timeout is None else timeout
+        deadline = time.monotonic() + max(0.0, timeout)
+        previous: tuple[int, int] | None = None
+        stable_polls = 0
+        while True:
+            path = Path(session["dir"]) / name
+            signature = self._segment_signature(path)
+            try:
+                returncode = session["proc"].poll()
+            except AttributeError, OSError, ValueError:
+                returncode = None
+
+            if signature is not None:
+                if signature == previous:
+                    stable_polls += 1
+                else:
+                    stable_polls = 0
+                previous = signature
+                # A cleanly exited process has closed all output files.  While
+                # running, require one unchanged stat sample to avoid serving a
+                # file while ffmpeg is still extending it.
+                if returncode == 0 or (returncode is None and stable_polls >= SEGMENT_STABLE_POLLS):
+                    return path
+
+            if returncode is not None and returncode != 0:
+                if not session.get("videoCandidates"):
+                    raise CastSegmentError("分片封装失败，请稍后重试", status_code=503, code="cast_segment_failed")
+                try:
+                    session = await self._recover_segment_session(key, name, session)
+                except CastSegmentError:
+                    raise
+                except Exception as exc:
+                    raise CastSegmentError(
+                        f"分片封装失败：{self._stderr_text(session) or exc}",
+                        status_code=503,
+                        code="cast_segment_failed",
+                    ) from exc
+                previous = None
+                stable_polls = 0
+                deadline = time.monotonic() + max(0.0, timeout)
+                continue
+
+            if time.monotonic() >= deadline:
+                if returncode is None:
+                    raise CastSegmentError("分片还没生成，请稍后重试", status_code=404, code="cast_no_segment")
+                raise CastSegmentError("分片封装失败，请稍后重试", status_code=503, code="cast_segment_failed")
+            await asyncio.sleep(min(SEGMENT_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
 
     def close_all(self) -> None:
         for key in list(self._sessions):

@@ -39,8 +39,31 @@ export function useArtplayer() {
       mpd(video, url, owner) {
         disposeEngine()
         const player = dashjs.MediaPlayer().create()
-        engine = { kind: 'dash', player, destroy: () => player.reset() }
-        player.on('error', (event) => owner.emit('dash-error', event))
+        const record = { kind: 'dash', player, destroy: () => player.reset() }
+        engine = record
+        player.on('error', (event) => {
+          if (engine !== record) return
+          const error = event && event.error ? event.error : {}
+          const data = error && error.data ? error.data : event && event.data ? event.data : {}
+          const request = data && data.request ? data.request : {}
+          const mediaType = request.mediaType || data.mediaType || error.mediaType || event && event.mediaType || ''
+          const status =
+            request.responseStatus ||
+            data.responseStatus ||
+            data.status ||
+            data.response && data.response.status ||
+            error.status ||
+            error.statusCode ||
+            event && event.status ||
+            0
+          owner.emit('dash-error', {
+            ...event,
+            mediaType,
+            kind: mediaType,
+            status: Number(status) || 0,
+            url: request.url || data.url || error.url || ''
+          })
+        })
         player.initialize(video, url, Boolean(owner.option.autoplay))
       },
       m3u8(video, url, owner) {

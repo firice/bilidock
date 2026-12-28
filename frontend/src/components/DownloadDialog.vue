@@ -2,7 +2,7 @@
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { api, isAborted } from '../api'
+import { api, isAborted, normalizeDownloadJob } from '../api'
 import { store, toast } from '../store'
 import { formatBitrate, formatBytes, formatDuration } from '../utils/format'
 
@@ -45,6 +45,31 @@ const dash = computed(() => Boolean(state.formats && state.formats.dash))
 const running = computed(() => job.value && ['queued', 'running'].includes(job.value.status))
 const done = computed(() => job.value && job.value.status === 'done')
 const fileUrl = computed(() => (job.value ? api.downloadFileUrl(job.value.id) : ''))
+const progressPercent = computed(() => {
+  if (!job.value) return 0
+  if (job.value.status === 'done') return 100
+  const total = Number(job.value.totalBytes)
+  const downloaded = Number(job.value.downloadedBytes)
+  if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded) && downloaded >= 0) {
+    return Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)))
+  }
+  const media = Number(job.value.mediaProgress ?? job.value.progress)
+  if (!Number.isFinite(media)) return 0
+  return Math.min(100, Math.max(0, Math.round((media > 1 ? media / 100 : media) * 100)))
+})
+const progressDetail = computed(() => {
+  if (!job.value) return ''
+  const total = Number(job.value.totalBytes)
+  const downloaded = Number(job.value.downloadedBytes)
+  if (Number.isFinite(total) && total > 0) {
+    const bytes = Number.isFinite(downloaded) && downloaded >= 0
+      ? `${formatBytes(downloaded)} / ${formatBytes(total)}`
+      : `总计 ${formatBytes(total)}`
+    const speed = Number(job.value.speedBytesPerSecond)
+    return Number.isFinite(speed) && speed > 0 ? `${bytes} · ${formatBytes(speed)}/s` : bytes
+  }
+  return `媒体处理 ${progressPercent.value}%`
+})
 
 const chosenVideo = computed(() => {
   const list = videos.value
@@ -216,7 +241,7 @@ async function start() {
         ? { format: state.type === 'danmaku' ? 'ass' : state.textFormat, lang: state.lang }
         : {})
     })
-    job.value = created
+    job.value = normalizeDownloadJob(created)
     watchJob(created.id)
   } catch (err) {
     if (!isAborted(err)) state.error = err.message || '创建下载任务失败'
@@ -239,7 +264,7 @@ function watchJob(id) {
       if (disposed) return
       pollFailures = 0
       pollError.value = ''
-      job.value = data
+      job.value = normalizeDownloadJob(data)
       if (['done', 'error', 'cancelled'].includes(data.status)) {
         terminal = true
         if (data.status === 'done') toast('下载完成', 'success')
@@ -263,7 +288,8 @@ function watchJob(id) {
 async function cancel() {
   if (!job.value) return
   try {
-    await api.cancelDownloadJob(job.value.id)
+    const response = await api.cancelDownloadJob(job.value.id)
+    toast(response && response.ok === false ? '任务已结束，无需取消' : '已请求取消，状态会在下一次同步中更新', 'info')
   } catch (err) {
     if (!isAborted(err)) state.error = err.message
   }
@@ -382,10 +408,11 @@ onBeforeUnmount(() => {
             <div v-if="job" class="dl-progress">
               <div class="dl-progress-head">
                 <span>{{ job.stage || job.status }}</span>
-                <span>{{ Math.round((job.progress || 0) * 100) }}%</span>
+                <span>{{ progressPercent }}%</span>
               </div>
-              <div class="dl-track"><span :style="{ width: Math.max(2, Math.round((job.progress || 0) * 100)) + '%' }" /></div>
-               <p class="dl-hint">{{ job.message || '' }}</p>
+              <div class="dl-track"><span :style="{ width: Math.max(2, progressPercent) + '%' }" /></div>
+              <p class="dl-progress-detail">{{ progressDetail }}</p>
+              <p class="dl-hint">{{ job.message || '' }}</p>
                <p v-if="pollError" class="dl-hint">{{ pollError }}</p>
             </div>
           </template>
@@ -582,6 +609,12 @@ onBeforeUnmount(() => {
   height: 100%;
   background: linear-gradient(90deg, #fb7299, #00aeec);
   transition: width 0.4s ease;
+}
+.dl-progress-detail {
+  margin: 8px 0 -2px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .dl-foot {
   display: flex;

@@ -3,6 +3,8 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from app.routers.download_api import _trim
+
 
 def _page(ids: list[str], *, total: int, has_more: bool) -> dict:
     return {
@@ -128,3 +130,72 @@ async def test_download_job_endpoints_reject_asr_job(api: httpx.AsyncClient, app
     assert cancel.status_code == 404
     assert remove.status_code == 404
     assert app.state.store.get_job("asr-job") is not None
+
+
+def test_trim_maps_byte_progress_from_legacy_message():
+    item = _trim(
+        {
+            "id": "job",
+            "kind": "download",
+            "status": "running",
+            "stage": "下载中",
+            "message": "12MB / 24MB · 3.0MB/s",
+            "progress": 0.42,
+            "payload": {},
+            "result": {},
+        }
+    )
+
+    assert item["progress"] == 0.42
+    assert item["downloadedBytes"] == 12 * 1024 * 1024
+    assert item["totalBytes"] == 24 * 1024 * 1024
+    assert item["speedBytesPerSecond"] == 3 * 1024 * 1024
+    assert item["mediaProgress"] is None
+    assert item["stage"] == "下载中"
+
+
+def test_trim_maps_media_progress_and_keeps_unknown_bytes_null():
+    item = _trim(
+        {
+            "id": "job",
+            "kind": "download",
+            "status": "running",
+            "message": "已下载 12s / 24s",
+            "progress": 0.5,
+            "payload": {},
+            "result": {},
+        }
+    )
+
+    assert item["downloadedBytes"] is None
+    assert item["totalBytes"] is None
+    assert item["speedBytesPerSecond"] is None
+    assert item["mediaProgress"] == 0.5
+
+
+def test_trim_uses_completed_result_size_without_inventing_running_bytes():
+    running = _trim(
+        {
+            "id": "running",
+            "kind": "download",
+            "status": "running",
+            "progress": 0.8,
+            "payload": {},
+            "result": {"size": 1234},
+        }
+    )
+    done = _trim(
+        {
+            "id": "done",
+            "kind": "download",
+            "status": "done",
+            "progress": 1.0,
+            "payload": {},
+            "result": {"size": 1234},
+        }
+    )
+
+    assert running["downloadedBytes"] is None
+    assert running["totalBytes"] is None
+    assert done["downloadedBytes"] == 1234
+    assert done["totalBytes"] == 1234

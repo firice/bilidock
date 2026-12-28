@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,31 @@ BATCH_PAGE_SIZE = 20
 BATCH_MAX_PAGES = 30
 
 
+_BYTE_TOKEN = r"\d+(?:[.,]\d+)?\s*(?:bytes?|[kmgtpe]i?b)"
+_BYTE_PAIR_RE = re.compile(rf"({_BYTE_TOKEN})\s*/\s*({_BYTE_TOKEN})", re.IGNORECASE)
+_SPEED_RE = re.compile(rf"({_BYTE_TOKEN})\s*(?:/s|/秒|每秒)", re.IGNORECASE)
+_MEDIA_PAIR_RE = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:秒|s)\s*/\s*(\d+(?:\.\d+)?)\s*(?:秒|s)(?![\w])",
+    re.IGNORECASE,
+)
+_MEDIA_PERCENT_RE = re.compile(r"(?:转存|封装|处理)[^%]{0,24}(\d+(?:\.\d+)?)\s*%")
+_BYTE_MULTIPLIERS = {
+    "b": 1,
+    "kb": 1024,
+    "kib": 1024,
+    "mb": 1024**2,
+    "mib": 1024**2,
+    "gb": 1024**3,
+    "gib": 1024**3,
+    "tb": 1024**4,
+    "tib": 1024**4,
+    "pb": 1024**5,
+    "pib": 1024**5,
+    "eb": 1024**6,
+    "eib": 1024**6,
+}
+
+
 async def _playlist_page(client: Any, kind: str, mid: int, playlist_id: int, page: int) -> dict[str, Any]:
     if kind == "season":
         return await playlist_service.get_season(client, mid, playlist_id, page)
@@ -103,14 +129,172 @@ async def _collect_playlist(
     return collected[:limit], total
 
 
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except TypeError, ValueError:
+        return None
+    return number if number == number and number not in (float("inf"), float("-inf")) else None
+
+
+def _progress_value(value: Any) -> float | None:
+    number = _number(value)
+    if number is None:
+        return None
+    if number > 1 and number <= 100:
+        number /= 100
+    return max(0.0, min(1.0, number))
+
+
+def _bytes_value(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = _number(value)
+        return max(0, round(number)) if number is not None else None
+    text = str(value).strip().replace(",", "")
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmgtpe]?i?b|bytes?)?", text, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1))
+    except TypeError, ValueError:
+        return None
+    unit = (match.group(2) or "b").lower()
+    multiplier = _BYTE_MULTIPLIERS.get(unit, 1)
+    return max(0, round(number * multiplier))
+
+
+def _metric_sources(job: dict[str, Any]) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = []
+    for value in (job, job.get("result"), job.get("payload")):
+        if not isinstance(value, dict):
+            continue
+        sources.append(value)
+        for nested_key in ("progress", "metrics", "stats", "download"):
+            nested = value.get(nested_key)
+            if isinstance(nested, dict):
+                sources.append(nested)
+    return sources
+
+
+def _first_metric(sources: list[dict[str, Any]], keys: tuple[str, ...], parser) -> Any:
+    for source in sources:
+        for key in keys:
+            if key in source and source[key] is not None:
+                value = parser(source[key])
+                if value is not None:
+                    return value
+    return None
+
+
+def _messages(sources: list[dict[str, Any]]) -> list[str]:
+    values: list[str] = []
+    for source in sources:
+        for key in ("message", "detail"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                values.append(value)
+    return values
+
+
+def _message_metrics(messages: list[str]) -> tuple[int | None, int | None, int | None, float | None, float | None]:
+    downloaded: int | None = None
+    total: int | None = None
+    speed: int | None = None
+    media_progress: float | None = None
+    for message in messages:
+        pair = _BYTE_PAIR_RE.search(message)
+        if pair:
+            downloaded = downloaded if downloaded is not None else _bytes_value(pair.group(1))
+            total = total if total is not None else _bytes_value(pair.group(2))
+        speed_match = _SPEED_RE.search(message)
+        if speed is None and speed_match:
+            speed = _bytes_value(speed_match.group(1))
+        media_match = _MEDIA_PAIR_RE.search(message)
+        if media_progress is None and media_match:
+            elapsed = _number(media_match.group(1))
+            duration = _number(media_match.group(2))
+            if elapsed is not None and duration is not None and duration > 0:
+                media_progress = max(0.0, min(1.0, elapsed / duration))
+        percent_match = _MEDIA_PERCENT_RE.search(message)
+        if media_progress is None and percent_match:
+            media_progress = _progress_value(percent_match.group(1))
+    return downloaded, total, speed, media_progress, None
+
+
 def _trim(job: dict[str, Any]) -> dict[str, Any]:
+    sources = _metric_sources(job)
+    messages = _messages(sources)
+    downloaded = _first_metric(
+        sources,
+        ("downloadedBytes", "downloaded_bytes", "bytesDownloaded", "bytes_downloaded", "downloaded"),
+        _bytes_value,
+    )
+    total = _first_metric(
+        sources,
+        (
+            "totalBytes",
+            "total_bytes",
+            "bytesTotal",
+            "bytes_total",
+            "expectedBytes",
+            "expected_bytes",
+            "contentLength",
+            "content_length",
+            "total",
+        ),
+        _bytes_value,
+    )
+    speed = _first_metric(
+        sources,
+        ("speedBytesPerSecond", "speed_bytes_per_second", "bytesPerSecond", "bytes_per_second", "speed"),
+        _bytes_value,
+    )
+    media_progress = _first_metric(
+        sources,
+        ("mediaProgress", "media_progress", "mediaPercent", "media_percent"),
+        _progress_value,
+    )
+    message_downloaded, message_total, message_speed, message_media, _ = _message_metrics(messages)
+    downloaded = downloaded if downloaded is not None else message_downloaded
+    total = total if total is not None else message_total
+    speed = speed if speed is not None else message_speed
+    media_progress = media_progress if media_progress is not None else message_media
+
+    status = job.get("status")
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    if status == "done" and downloaded is None:
+        downloaded = _bytes_value(result.get("size"))
+    if status == "done" and total is None and downloaded is not None:
+        total = downloaded
+
+    progress = _progress_value(job.get("progress"))
+    if status == "done":
+        progress = 1.0
+    elif progress is None:
+        if downloaded is not None and total is not None and total > 0:
+            progress = max(0.0, min(1.0, downloaded / total))
+        elif media_progress is not None:
+            progress = media_progress
+        else:
+            progress = 0.0
+    if media_progress is None and total is None:
+        media_progress = progress
+
     return {
         "id": job["id"],
         "kind": job["kind"],
-        "status": job["status"],
+        "status": status,
         "stage": job.get("stage"),
         "message": job.get("message"),
-        "progress": job.get("progress"),
+        "progress": progress,
+        "downloadedBytes": downloaded,
+        "totalBytes": total,
+        "speedBytesPerSecond": speed,
+        "mediaProgress": media_progress,
         "payload": job.get("payload"),
         "result": job.get("result"),
         "error": error_summary(job.get("error")),
@@ -120,12 +304,13 @@ def _trim(job: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get("/jobs")
-async def list_jobs(request: Request, limit: int = Query(50, ge=1, le=200)):
+async def list_jobs(request: Request, limit: int = Query(200, ge=1, le=200)):
     jobs = request.app.state.store.list_jobs("download", limit)
     items = []
     for job in jobs:
         item = _trim(job)
-        if job.get("status") == "done" and job.get("result", {}).get("path"):
+        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        if job.get("status") == "done" and result.get("path"):
             item["downloadUrl"] = f"/api/download/jobs/{job['id']}/file"
         items.append(item)
     return {"items": items}

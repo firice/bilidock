@@ -15,6 +15,7 @@ from app import cast as cast_mod
 from app.asr import fastdl, ghnet
 from app.downloads import Downloads, safe_filename
 from app.jobs import JobManager
+from app.routers import bili_api
 
 
 class _Resp:
@@ -222,6 +223,100 @@ def _dash_payload() -> dict:
             "audio": [{"id": 30280, "baseUrl": "https://cdn.example.com/a80.m4s"}],
         }
     }
+
+
+def _dash_rotation_payload() -> dict:
+    return {
+        "dash": True,
+        "duration": 120,
+        "qualities": [
+            {
+                "id": 80,
+                "codecs": "avc1.640032",
+                "width": 1920,
+                "height": 1080,
+                "bandwidth": 1900,
+                "url": "https://cdn.example/video-primary.m4s",
+                "backupUrls": [
+                    "https://cdn.example/video-backup-1.m4s",
+                    "https://cdn.example/video-backup-2.m4s",
+                ],
+                "initRange": "0-800",
+                "indexRange": "801-2000",
+            }
+        ],
+        "audios": [
+            {
+                "id": 30280,
+                "bandwidth": 320,
+                "codecs": "mp4a.40.2",
+                "url": "https://cdn.example/audio-primary.m4s",
+                "backupUrls": ["https://cdn.example/audio-backup-1.m4s"],
+                "initRange": "0-700",
+                "indexRange": "701-1500",
+            }
+        ],
+    }
+
+
+async def test_mpd_and_stream_keep_video_audio_backup_candidates_independent(api, monkeypatch):
+    async def fake_get_playurl(*args, **kwargs) -> dict:
+        return _dash_rotation_payload()
+
+    monkeypatch.setattr(bili_api.video_service, "get_playurl", fake_get_playurl)
+
+    response = await api.get(
+        "/api/video/BV1xx411c7mD/mpd",
+        params={"cid": 1, "qn": 80, "audio": 30280},
+    )
+    assert response.status_code == 200
+    body = response.text
+    assert "video-primary.m4s" in body
+    assert "video-backup-1.m4s" in body
+    assert "video-backup-2.m4s" in body
+    assert "audio-primary.m4s" in body
+    assert "audio-backup-1.m4s" in body
+
+    rotated = await api.get(
+        "/api/video/BV1xx411c7mD/mpd",
+        params={
+            "cid": 1,
+            "qn": 80,
+            "audio": 30280,
+            "video_index": 1,
+            "audio_index": 0,
+        },
+    )
+    assert rotated.status_code == 200
+    rotated_body = rotated.text
+    assert "video-backup-1.m4s" in rotated_body
+    assert "video-primary.m4s" not in rotated_body
+    assert "audio-primary.m4s" in rotated_body
+    assert "audio-backup-1.m4s" not in rotated_body
+
+    audio = await api.get(
+        "/api/video/BV1xx411c7mD/stream",
+        params={"cid": 1, "type": "audio", "audioQn": 30280, "audio_index": 1},
+    )
+    assert audio.status_code == 302
+    assert audio.headers["location"] == "https://cdn.example/audio-backup-1.m4s"
+
+    async def fake_durl_playurl(*args, **kwargs):
+        return {
+            "dash": False,
+            "durl": [
+                {},
+                {"url": "https://cdn.example/muxed.mp4", "backupUrls": ["https://cdn.example/muxed-backup.mp4"]},
+            ],
+        }
+
+    monkeypatch.setattr(bili_api.video_service, "get_playurl", fake_durl_playurl)
+    muxed = await api.get(
+        "/api/video/BV1xx411c7mD/stream",
+        params={"cid": 1, "type": "video", "video_index": 1},
+    )
+    assert muxed.status_code == 302
+    assert muxed.headers["location"] == "https://cdn.example/muxed-backup.mp4"
 
 
 async def test_cast_spawn_reports_missing_ffmpeg_and_cleans_workdir(settings, monkeypatch, tmp_path):

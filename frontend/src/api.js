@@ -165,6 +165,172 @@ const del = (path, params, options) => request(path, { ...options, method: 'DELE
 
 const enc = encodeURIComponent
 
+const DOWNLOAD_BYTE_TOKEN = String.raw`\d+(?:[.,]\d+)?\s*(?:bytes?|[kmgtpe]i?b)`
+const DOWNLOAD_BYTE_PAIR_RE = new RegExp(`(${DOWNLOAD_BYTE_TOKEN})\\s*/\\s*(${DOWNLOAD_BYTE_TOKEN})`, 'i')
+const DOWNLOAD_SPEED_RE = new RegExp(`(${DOWNLOAD_BYTE_TOKEN})\\s*(?:/s|/秒|每秒)`, 'i')
+const DOWNLOAD_MEDIA_PAIR_RE = /(?<![\w.])(\d+(?:\.\d+)?)\s*(?:秒|s)\s*\/\s*(\d+(?:\.\d+)?)\s*(?:秒|s)(?![\w])/i
+const DOWNLOAD_MEDIA_PERCENT_RE = /(?:转存|封装|处理)[^%]{0,24}(\d+(?:\.\d+)?)\s*%/
+const DOWNLOAD_BYTE_MULTIPLIERS = {
+  b: 1,
+  kb: 1024,
+  kib: 1024,
+  mb: 1024 ** 2,
+  mib: 1024 ** 2,
+  gb: 1024 ** 3,
+  gib: 1024 ** 3,
+  tb: 1024 ** 4,
+  tib: 1024 ** 4,
+  pb: 1024 ** 5,
+  pib: 1024 ** 5,
+  eb: 1024 ** 6,
+  eib: 1024 ** 6
+}
+
+function finiteNumber(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function normalizeProgress(value) {
+  const number = finiteNumber(value)
+  if (number === null) return null
+  return Math.max(0, Math.min(1, number > 1 && number <= 100 ? number / 100 : number))
+}
+
+function bytesValue(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return null
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.max(0, Math.round(value)) : null
+  const text = String(value).trim().replaceAll(',', '')
+  const match = text.match(/^(\d+(?:\.\d+)?)\s*([kmgtpe]?i?b|bytes?)?$/i)
+  if (!match) return null
+  const number = Number(match[1])
+  const multiplier = DOWNLOAD_BYTE_MULTIPLIERS[(match[2] || 'b').toLowerCase()] || 1
+  return Number.isFinite(number) ? Math.max(0, Math.round(number * multiplier)) : null
+}
+
+function downloadMetricSources(job) {
+  const sources = []
+  for (const value of [job, job && job.result, job && job.payload]) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    sources.push(value)
+    for (const key of ['progress', 'metrics', 'stats', 'download']) {
+      if (value[key] && typeof value[key] === 'object' && !Array.isArray(value[key])) sources.push(value[key])
+    }
+  }
+  return sources
+}
+
+function firstDownloadMetric(sources, keys, parser) {
+  for (const source of sources) {
+    for (const key of keys) {
+      if (source[key] === undefined || source[key] === null) continue
+      const value = parser(source[key])
+      if (value !== null) return value
+    }
+  }
+  return null
+}
+
+function downloadMessageMetrics(sources) {
+  let downloadedBytes = null
+  let totalBytes = null
+  let speedBytesPerSecond = null
+  let mediaProgress = null
+  for (const source of sources) {
+    const message = typeof source.message === 'string' ? source.message : typeof source.detail === 'string' ? source.detail : ''
+    if (!message) continue
+    const pair = message.match(DOWNLOAD_BYTE_PAIR_RE)
+    if (pair) {
+      if (downloadedBytes === null) downloadedBytes = bytesValue(pair[1])
+      if (totalBytes === null) totalBytes = bytesValue(pair[2])
+    }
+    const speed = message.match(DOWNLOAD_SPEED_RE)
+    if (speedBytesPerSecond === null && speed) speedBytesPerSecond = bytesValue(speed[1])
+    const media = message.match(DOWNLOAD_MEDIA_PAIR_RE)
+    if (mediaProgress === null && media) {
+      const elapsed = finiteNumber(media[1])
+      const duration = finiteNumber(media[2])
+      if (elapsed !== null && duration > 0) mediaProgress = Math.max(0, Math.min(1, elapsed / duration))
+    }
+    const percent = message.match(DOWNLOAD_MEDIA_PERCENT_RE)
+    if (mediaProgress === null && percent) mediaProgress = normalizeProgress(percent[1])
+  }
+  return { downloadedBytes, totalBytes, speedBytesPerSecond, mediaProgress }
+}
+
+export function normalizeDownloadJob(job) {
+  if (!job || typeof job !== 'object') return job
+  const sources = downloadMetricSources(job)
+  const messages = downloadMessageMetrics(sources)
+  let downloadedBytes = firstDownloadMetric(
+    sources,
+    ['downloadedBytes', 'downloaded_bytes', 'bytesDownloaded', 'bytes_downloaded', 'downloaded'],
+    bytesValue
+  )
+  let totalBytes = firstDownloadMetric(
+    sources,
+    ['totalBytes', 'total_bytes', 'bytesTotal', 'bytes_total', 'expectedBytes', 'expected_bytes', 'contentLength', 'content_length', 'total'],
+    bytesValue
+  )
+  let speedBytesPerSecond = firstDownloadMetric(
+    sources,
+    ['speedBytesPerSecond', 'speed_bytes_per_second', 'bytesPerSecond', 'bytes_per_second', 'speed'],
+    bytesValue
+  )
+  let mediaProgress = firstDownloadMetric(
+    sources,
+    ['mediaProgress', 'media_progress', 'mediaPercent', 'media_percent'],
+    normalizeProgress
+  )
+  downloadedBytes ??= messages.downloadedBytes
+  totalBytes ??= messages.totalBytes
+  speedBytesPerSecond ??= messages.speedBytesPerSecond
+  mediaProgress ??= messages.mediaProgress
+
+  const status = job.status || 'queued'
+  const result = job.result && typeof job.result === 'object' ? job.result : {}
+  if (status === 'done' && downloadedBytes === null) downloadedBytes = bytesValue(result.size)
+  if (status === 'done' && totalBytes === null && downloadedBytes !== null) totalBytes = downloadedBytes
+
+  let progress = normalizeProgress(job.progress)
+  if (status === 'done') progress = 1
+  else if (progress === null) {
+    if (downloadedBytes !== null && totalBytes > 0) progress = Math.max(0, Math.min(1, downloadedBytes / totalBytes))
+    else if (mediaProgress !== null) progress = mediaProgress
+    else progress = 0
+  }
+  if (mediaProgress === null && totalBytes === null) mediaProgress = progress
+
+  return {
+    ...job,
+    status,
+    stage: job.stage ?? null,
+    message: job.message ?? null,
+    progress,
+    downloadedBytes,
+    totalBytes,
+    speedBytesPerSecond,
+    mediaProgress
+  }
+}
+
+export function normalizeDownloadJobsResponse(data) {
+  const response = data && typeof data === 'object' ? data : {}
+  return {
+    ...response,
+    items: Array.isArray(response.items) ? response.items.map(normalizeDownloadJob).filter(Boolean) : []
+  }
+}
+
+export function normalizeDownloadBatchResponse(data) {
+  const response = data && typeof data === 'object' ? data : {}
+  return {
+    ...response,
+    jobs: Array.isArray(response.jobs) ? response.jobs.map(normalizeDownloadJob).filter(Boolean) : []
+  }
+}
+
 export const api = {
   initializeAuth,
 
@@ -274,10 +440,10 @@ export const api = {
 
   resolve: (url, options) => get('/api/resolve', { url }, { timeout: 15000, ...options }),
 
-  createDownloadJob: (payload) => post('/api/download/jobs', payload),
-  createDownloadBatch: (payload) => post('/api/download/batch', payload, { timeout: 30000 }),
-  downloadJob: (id, options) =>
-    get(`/api/download/jobs/${enc(id)}`, null, { timeout: 8000, ...options }),
+  createDownloadJob: async (payload) => normalizeDownloadJob(await post('/api/download/jobs', payload)),
+  createDownloadBatch: async (payload) => normalizeDownloadBatchResponse(await post('/api/download/batch', payload, { timeout: 30000 })),
+  downloadJob: async (id, options) =>
+    normalizeDownloadJob(await get(`/api/download/jobs/${enc(id)}`, null, { timeout: 8000, ...options })),
   cancelDownloadJob: (id) => post(`/api/download/jobs/${enc(id)}/cancel`),
   deleteDownloadJob: (id) => del(`/api/download/jobs/${enc(id)}`),
   downloadFileUrl: (id) => `/api/download/jobs/${enc(id)}/file`,
@@ -299,6 +465,6 @@ export const api = {
   downloadLocalModel: (model) => post('/api/asr/local-models/download', { model }),
   modelJob: (id, options) => get(`/api/asr/local-models/jobs/${enc(id)}`, null, { timeout: 0, ...options }),
 
-  downloadJobs: ({ limit = 200, ...options } = {}) =>
-    get('/api/download/jobs', { limit }, { timeout: 12000, ...options })
+  downloadJobs: async ({ limit = 200, ...options } = {}) =>
+    normalizeDownloadJobsResponse(await get('/api/download/jobs', { limit }, { timeout: 12000, ...options }))
 }

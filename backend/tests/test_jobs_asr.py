@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+import threading
 import time
 import wave
 from pathlib import Path
@@ -113,6 +114,86 @@ class TestJobManager:
 
             assert manager.cancel(job["id"]) is False
         finally:
+            manager.shutdown()
+
+    def test_queued_cancel_does_not_run_after_worker_is_released(self, store):
+        manager = JobManager(store, max_workers=1)
+        started = threading.Event()
+        release = threading.Event()
+        ran = threading.Event()
+
+        def blocker(ctx: JobContext, payload):
+            started.set()
+            release.wait(2)
+            return {}
+
+        def queued(ctx: JobContext, payload):
+            ran.set()
+            return {}
+
+        try:
+            first = manager.submit("asr", {}, blocker)
+            assert started.wait(1)
+            second = manager.submit("asr", {}, queued)
+            assert manager.cancel(second["id"]) is True
+            release.set()
+            assert wait_status(store, first["id"])["status"] == "done"
+            assert wait_status(store, second["id"])["status"] == "cancelled"
+            assert not ran.is_set()
+            assert second["id"] not in manager._futures
+        finally:
+            release.set()
+            manager.shutdown()
+
+    def test_watchdog_marks_timeout_and_requests_runner_cancel(self, store):
+        manager = JobManager(store, max_workers=1, timeout=0.05)
+        stopped = threading.Event()
+
+        def runner(ctx: JobContext, payload):
+            try:
+                while True:
+                    ctx.check()
+                    time.sleep(0.005)
+            except Exception:
+                stopped.set()
+                raise
+
+        try:
+            job = manager.submit("asr", {}, runner)
+            timed_out = wait_status(store, job["id"])
+            assert timed_out["status"] == "error"
+            assert timed_out["stage"] == "超时"
+            assert timed_out["message"] == "任务超时"
+            assert "timeout" in timed_out["error"]
+            manager.shutdown()
+            assert stopped.is_set()
+        finally:
+            manager.shutdown()
+
+    def test_cancel_done_race_keeps_one_terminal_state(self, store):
+        manager = JobManager(store, max_workers=1)
+        started = threading.Event()
+        release = threading.Event()
+
+        def runner(ctx: JobContext, payload):
+            started.set()
+            release.wait(2)
+            return {"ok": True}
+
+        try:
+            job = manager.submit("asr", {}, runner)
+            assert started.wait(1)
+            canceller = threading.Thread(target=manager.cancel, args=(job["id"],))
+            canceller.start()
+            release.set()
+            canceller.join(1)
+            final = wait_status(store, job["id"])
+            assert final["status"] in {"done", "cancelled"}
+            assert manager.cancel(job["id"]) is False
+            if final["status"] == "done":
+                assert final["result"] == {"ok": True}
+        finally:
+            release.set()
             manager.shutdown()
 
     def test_cancel_unknown_job_returns_false(self, store):

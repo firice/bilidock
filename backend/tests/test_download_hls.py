@@ -68,6 +68,70 @@ class FakeSubprocess:
         )
 
 
+class FakeRangeResponse:
+    def __init__(self, status: int, headers: dict[str, str], body: bytes):
+        self.status_code = status
+        self.headers = headers
+        self.body = body
+
+    async def aiter_bytes(self, _chunk_size: int):
+        yield self.body
+
+    async def aclose(self):
+        return None
+
+
+class FakeRangeServer:
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        ignore_range: bool = False,
+        fail_ranges: set[tuple[int, int]] | None = None,
+        early_ranges: set[tuple[int, int]] | None = None,
+    ):
+        self.body = body
+        self.ignore_range = ignore_range
+        self.fail_ranges = set(fail_ranges or ())
+        self.early_ranges = set(early_ranges or ())
+        self.requests: list[tuple[int, int] | None] = []
+
+    def response(self, request: httpx.Request) -> FakeRangeResponse:
+        value = request.headers.get("Range")
+        if value and not self.ignore_range:
+            raw = value.removeprefix("bytes=")
+            start_text, end_text = raw.split("-", 1)
+            start, end = int(start_text), int(end_text)
+            self.requests.append((start, end))
+            if (start, end) in self.fail_ranges:
+                raise RuntimeError("fake CDN failure")
+            data = self.body[start : end + 1]
+            if (start, end) in self.early_ranges:
+                data = data[:-1]
+            headers = {
+                "content-range": f"bytes {start}-{end}/{len(self.body)}",
+                "content-length": str(end - start + 1),
+            }
+            return FakeRangeResponse(206, headers, data)
+        self.requests.append(None)
+        return FakeRangeResponse(200, {"content-length": str(len(self.body))}, self.body)
+
+
+class FakeRangeClient:
+    def __init__(self, server: FakeRangeServer):
+        self.server = server
+
+    async def aclose(self):
+        return None
+
+    def build_request(self, method, url, headers=None):
+        return httpx.Request(method, url, headers=headers or {})
+
+    async def send(self, request, *, stream):
+        assert stream is True
+        return self.server.response(request)
+
+
 class FakeCastService:
     def __init__(
         self,
@@ -382,6 +446,90 @@ def test_mixed_download_uses_safe_external_stream_helper(settings, store, ctx, m
     ]
     assert result["transcoded"] is False
     assert Path(result["path"]).stat().st_size == 2048
+
+
+@pytest.mark.asyncio
+async def test_resumable_range_download_flushes_and_resumes(monkeypatch, tmp_path):
+    payload = b"0123456789"
+    server = FakeRangeServer(payload, fail_ranges={(4, 7), (8, 9)})
+
+    async def allow_test_url(url, *, allowed_hosts=None, **_kwargs):
+        assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+        return urlsplit(url), "93.184.216.34"
+
+    monkeypatch.setattr(downloads_module, "resolve_public_host", allow_test_url)
+    monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeRangeClient(server))
+    part = tmp_path / "stream.part"
+    with pytest.raises(RuntimeError, match="fake CDN failure"):
+        await downloads_module._download_external_resumable(
+            "https://upos-sz.bilivideo.com/video.mp4",
+            part,
+            stream_key="stable-stream",
+            total_size=len(payload),
+            chunk_size=4,
+            max_concurrency=1,
+            max_retries=0,
+        )
+
+    sidecar = downloads_module.sidecar_path(part)
+    saved = downloads_module.load_metadata(sidecar, stream_key="stable-stream", total_size=len(payload), chunk_size=4)
+    assert saved is not None
+    assert 0 in saved.completed_chunks
+    assert 1 not in saved.completed_chunks
+
+    server.fail_ranges.clear()
+    result = await downloads_module._download_external_resumable(
+        "https://upos-sz.bilivideo.com/video.mp4?fresh=1",
+        part,
+        stream_key="stable-stream",
+        total_size=len(payload),
+        chunk_size=4,
+        max_concurrency=1,
+        max_retries=0,
+    )
+    assert result == len(payload)
+    assert part.read_bytes() == payload
+    assert server.requests.count((0, 3)) == 1
+    assert server.requests.count((4, 7)) >= 2
+    assert server.requests.count((8, 9)) == 2
+
+
+@pytest.mark.asyncio
+async def test_resumable_range_validates_early_eof_and_falls_back_when_unsupported(monkeypatch, tmp_path):
+    payload = b"abcdefgh"
+
+    async def allow_test_url(url, *, allowed_hosts=None, **_kwargs):
+        assert allowed_hosts == downloads_module.ALLOWED_MEDIA_HOSTS
+        return urlsplit(url), "93.184.216.34"
+
+    monkeypatch.setattr(downloads_module, "resolve_public_host", allow_test_url)
+    early_server = FakeRangeServer(payload, early_ranges={(0, 3)})
+    monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeRangeClient(early_server))
+    with pytest.raises(RuntimeError, match="提前结束"):
+        await downloads_module._download_external_resumable(
+            "https://upos-sz.bilivideo.com/video.mp4",
+            tmp_path / "early.part",
+            stream_key="early",
+            total_size=len(payload),
+            chunk_size=4,
+            max_retries=0,
+        )
+
+    fallback_server = FakeRangeServer(payload, ignore_range=True)
+    monkeypatch.setattr(downloads_module, "_pinned_client", lambda *_args: FakeRangeClient(fallback_server))
+    part = tmp_path / "fallback.part"
+    result = await downloads_module._download_external_resumable(
+        "https://upos-sz.bilivideo.com/video.mp4",
+        part,
+        stream_key="fallback",
+        total_size=len(payload),
+        chunk_size=4,
+        max_retries=0,
+    )
+    assert result == len(payload)
+    assert part.read_bytes() == payload
+    assert not downloads_module.sidecar_path(part).exists()
+    assert fallback_server.requests == [None, None]
 
 
 def test_mixed_download_tries_backup_url_after_primary_failure(settings, store, ctx, monkeypatch):

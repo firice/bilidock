@@ -72,6 +72,8 @@ let hlsStallActive = false
 let lastHlsProgress = 0
 const HLS_STALL_TIMEOUT_MS = 13000
 const COMPAT_WAIT_TIMEOUT_MS = 15 * 60 * 1000
+const DASH_MAX_CANDIDATES = 3
+let dashCandidateState = null
 
 const prefs = computed(() => store.prefs)
 const qualities = computed(() => (play.value && play.value.qualities) || [])
@@ -102,14 +104,22 @@ function bvid() {
   return props.detail.bvid
 }
 
-function mpdUrl() {
-  return api.mpd(bvid(), {
+function appendQuery(url, params) {
+  const entries = Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null && value !== '')
+  if (!entries.length) return url
+  const query = entries.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`).join('&')
+  return url + (url.includes('?') ? '&' : '?') + query
+}
+
+function mpdUrl({ videoIndex = 0, audioIndex = 0 } = {}) {
+  const url = api.mpd(bvid(), {
     cid: props.cid,
     qn: currentQn.value || undefined,
     audio: currentAudio.value || undefined,
     epId: props.epId,
     bangumi: props.bangumi
   })
+  return appendQuery(url, { video_index: videoIndex, audio_index: audioIndex })
 }
 
 function audioStream() {
@@ -118,10 +128,13 @@ function audioStream() {
   return list.find((item) => item.id === currentAudio.value) || list[0]
 }
 
-function audioStreamUrl() {
+function audioStreamUrl(audioIndex = 0) {
   const stream = audioStream()
   if (!stream) return ''
-  return api.streamUrl(bvid(), { cid: props.cid, type: 'audio', audioQn: stream.id, epId: props.epId, bangumi: props.bangumi })
+  return appendQuery(
+    api.streamUrl(bvid(), { cid: props.cid, type: 'audio', audioQn: stream.id, epId: props.epId, bangumi: props.bangumi }),
+    { audio_index: audioIndex }
+  )
 }
 
 function scheduleAudioRefresh() {
@@ -136,6 +149,7 @@ function scheduleAudioRefresh() {
 async function applySource({ resume = true } = {}) {
   if (!play.value) return
   sourceRequestGeneration += 1
+  resetDashCandidates()
   clearHlsStallWatchdog()
   hlsStallActive = false
   compat.value = { active: false, progress: 0, message: '' }
@@ -145,7 +159,7 @@ async function applySource({ resume = true } = {}) {
   try {
     if (audioOnly.value) {
       const stream = audioStream()
-      const url = audioStreamUrl()
+      const url = audioStreamUrl(dashCandidateState.audioIndex)
       if (!stream || !url) throw new Error('该视频没有独立音轨，无法仅音频播放')
       mount(url, 'audio')
       scheduleAudioRefresh()
@@ -329,6 +343,119 @@ function resolveSourceMode(url, type, explicitMode = '') {
   return 'direct'
 }
 
+function resetDashCandidates() {
+  dashCandidateState = { generation: sourceRequestGeneration, videoIndex: 0, audioIndex: 0 }
+}
+
+function candidateUrls(stream) {
+  if (!stream) return []
+  const backups = Array.isArray(stream.backupUrls) && stream.backupUrls.length
+    ? stream.backupUrls
+    : Array.isArray(stream.rawBackupUrls) ? stream.rawBackupUrls : []
+  const values = [stream.url || stream.rawUrl || '', ...backups]
+  return values
+    .map((value) => String(value || '').trim())
+    .filter((value, index, list) => value && list.indexOf(value) === index)
+}
+
+function dashStream(kind) {
+  const list = kind === 'audio' ? audios.value : qualities.value
+  if (!list.length) return null
+  const wanted = kind === 'audio' ? currentAudio.value : currentQn.value
+  return list.find((item) => Number(item.id) === Number(wanted)) || list[0]
+}
+
+function dashCandidateCount(kind) {
+  return Math.min(DASH_MAX_CANDIDATES, candidateUrls(dashStream(kind)).length)
+}
+
+function dashFailureStatus(event) {
+  const values = [
+    event && event.status,
+    event && event.statusCode,
+    event && event.error && event.error.status,
+    event && event.error && event.error.statusCode,
+    event && event.error && event.error.data && event.error.data.status,
+    event && event.error && event.error.data && event.error.data.statusCode,
+    event && event.error && event.error.data && event.error.data.responseStatus,
+    event && event.error && event.error.data && event.error.data.response && event.error.data.response.status,
+    event && event.data && event.data.status,
+    event && event.data && event.data.responseStatus
+  ]
+  for (const value of values) {
+    const status = Number(value)
+    if (Number.isInteger(status) && status >= 100 && status <= 599) return status
+  }
+  return 0
+}
+
+function dashFailureText(event) {
+  try {
+    return JSON.stringify(event || '').toLowerCase()
+  } catch {
+    return String(event || '').toLowerCase()
+  }
+}
+
+function dashFailureKind(event) {
+  const explicit = event && (event.mediaType || event.kind || (event.error && event.error.mediaType))
+  if (String(explicit || '').toLowerCase().includes('audio')) return 'audio'
+  if (String(explicit || '').toLowerCase().includes('video')) return 'video'
+  const request = event && event.error && event.error.data && event.error.data.request
+  const requestType = request && (request.mediaType || request.type || request.contentType)
+  if (String(requestType || '').toLowerCase().includes('audio')) return 'audio'
+  if (String(requestType || '').toLowerCase().includes('video')) return 'video'
+  const requestUrl = request && request.url
+  if (requestUrl) {
+    const audio = candidateUrls(dashStream('audio'))
+    const video = candidateUrls(dashStream('video'))
+    if (audio.includes(requestUrl) && !video.includes(requestUrl)) return 'audio'
+    if (video.includes(requestUrl) && !audio.includes(requestUrl)) return 'video'
+  }
+  const text = dashFailureText(event)
+  if (text.includes('audio') || text.includes('mp4a')) return 'audio'
+  if (text.includes('video') || text.includes('avc') || text.includes('hev')) return 'video'
+  return 'auto'
+}
+
+function dashFailureIsRetryable(event) {
+  const status = dashFailureStatus(event)
+  if ([401, 403, 408, 425, 429].includes(status) || status >= 500) return true
+  if (status >= 400 && status < 500) return status === 404
+  const text = dashFailureText(event)
+  if (/(network|timeout|failed|loading|segment|manifest|http)/.test(text)) return true
+  if (/(unsupported|codec|mediasource|sourcebuffer)/.test(text)) return false
+  return true
+}
+
+function rotateDashCandidate(reason, kind = 'auto') {
+  if (sourceMode.value !== 'dash' || audioOnly.value || cancelled || !art) return false
+  if (!dashCandidateState || dashCandidateState.generation !== sourceRequestGeneration) resetDashCandidates()
+  const state = dashCandidateState
+  const kinds = kind === 'video' || kind === 'audio' ? [kind] : ['video', 'audio']
+  const nextKind = kinds.find((candidateKind) => state[`${candidateKind}Index`] + 1 < dashCandidateCount(candidateKind))
+  if (!nextKind) return false
+  state[`${nextKind}Index`] += 1
+  const resumeAt = currentTime()
+  if (resumeAt > 0) pendingSeek = resumeAt
+  clearHlsStallWatchdog()
+  hlsStallActive = false
+  mount(mpdUrl({ videoIndex: state.videoIndex, audioIndex: state.audioIndex }), 'mpd')
+  return true
+}
+
+function rotateAudioOnlyCandidate() {
+  if (!audioOnly.value || cancelled || !art) return false
+  if (!dashCandidateState || dashCandidateState.generation !== sourceRequestGeneration) resetDashCandidates()
+  const state = dashCandidateState
+  if (state.audioIndex + 1 >= dashCandidateCount('audio')) return false
+  state.audioIndex += 1
+  const resumeAt = currentTime()
+  if (resumeAt > 0) pendingSeek = resumeAt
+  mount(audioStreamUrl(state.audioIndex), 'audio')
+  return true
+}
+
 function updateDurationLabel() {
   const mediaDuration = art ? Number(art.duration) : NaN
   const detailDuration = Number(props.detail.duration)
@@ -344,17 +471,21 @@ function clearHlsStallWatchdog() {
 }
 
 function armHlsStallWatchdog() {
-  if (hlsStallTimer !== null || !art || !art.video || art.video.paused || sourceMode.value !== 'hls') return
+  if (hlsStallTimer !== null || !art || !art.video || art.video.paused || !['hls', 'dash'].includes(sourceMode.value)) return
   const generation = sourceRequestGeneration
   hlsStallTimer = setTimeout(() => {
     hlsStallTimer = null
-    if (generation !== sourceRequestGeneration || !hlsStallActive || !art || !art.video || art.video.paused || sourceMode.value !== 'hls' || cancelled) return
-    fallbackCompat('HLS 播放等待超时').catch(() => {})
+    if (generation !== sourceRequestGeneration || !hlsStallActive || !art || !art.video || art.video.paused || !['hls', 'dash'].includes(sourceMode.value) || cancelled) return
+    if (sourceMode.value === 'dash') {
+      if (!rotateDashCandidate('DASH 播放等待超时')) fallbackCompat('DASH 播放等待超时').catch(() => {})
+    } else {
+      fallbackCompat('HLS 播放等待超时').catch(() => {})
+    }
   }, HLS_STALL_TIMEOUT_MS)
 }
 
 function onHlsWaiting() {
-  if (sourceMode.value !== 'hls' || !art || !art.video) return
+  if (!['hls', 'dash'].includes(sourceMode.value) || !art || !art.video) return
   if (art.video.paused) {
     clearHlsStallWatchdog()
     hlsStallActive = false
@@ -371,7 +502,7 @@ function onHlsPlaying() {
 }
 
 function noteHlsProgress(time) {
-  if (sourceMode.value !== 'hls') return
+  if (!['hls', 'dash'].includes(sourceMode.value)) return
   if (!art || !art.video || art.video.paused) {
     hlsStallActive = false
     clearHlsStallWatchdog()
@@ -446,15 +577,22 @@ function bindEvents() {
   art.on('hls-error', () => {
     if (isCurrent() && sourceMode.value === 'hls' && !audioOnly.value) fallbackCompat('HLS 播放失败').catch(() => {})
   })
-  art.on('dash-error', () => {
-    if (isCurrent() && sourceMode.value === 'dash' && !compat.value.active && !audioOnly.value) fallbackCompat('DASH 播放失败').catch(() => {})
+  art.on('dash-error', (event) => {
+    if (!isCurrent() || sourceMode.value !== 'dash' || compat.value.active || audioOnly.value) return
+    if (!dashFailureIsRetryable(event)) {
+      fallbackCompat('DASH 播放失败').catch(() => {})
+      return
+    }
+    if (!rotateDashCandidate('DASH 播放失败', dashFailureKind(event))) fallbackCompat('DASH 播放失败').catch(() => {})
   })
   art.on('video:error', () => {
     if (!isCurrent()) return
     if (sourceMode.value === 'hls' && !audioOnly.value) {
       fallbackCompat('HLS 播放失败').catch(() => {})
+    } else if (sourceMode.value === 'dash' && !audioOnly.value) {
+      if (!rotateDashCandidate('DASH 播放失败')) fallbackCompat('DASH 播放失败').catch(() => {})
     } else if (audioOnly.value) {
-      applySource().catch(() => {})
+      if (!rotateAudioOnlyCandidate()) handleFatal(new Error('音频播放失败'))
     }
   })
 }

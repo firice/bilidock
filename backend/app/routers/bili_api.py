@@ -145,6 +145,32 @@ def _pick_audio(play: dict[str, Any], audio_qn: int | None) -> dict[str, Any] | 
     return max(audios, key=lambda a: int(a.get("bandwidth") or 0))
 
 
+def _stream_candidates(stream: dict[str, Any] | None) -> list[str]:
+    """Return the signed primary URL followed by same-track backups.
+
+    video.py keeps both proxied and raw backup fields for callers that need
+    different transport details.  MPD/stream routes must prefer the proxied
+    values, while still accepting the raw shape used by lightweight test
+    stubs and older cached responses.
+    """
+    if not stream:
+        return []
+    values: list[Any] = [stream.get("url") or stream.get("rawUrl") or ""]
+    backups = stream.get("backupUrls")
+    if not backups:
+        backups = stream.get("rawBackupUrls")
+    if isinstance(backups, (list, tuple)):
+        values.extend(backups)
+    return [str(value).strip() for value in values if str(value or "").strip()]
+
+
+def _stream_candidate(stream: dict[str, Any] | None, index: int = 0) -> str:
+    candidates = _stream_candidates(stream)
+    if index < 0 or index >= len(candidates):
+        return ""
+    return candidates[index]
+
+
 async def _resolve_cid(request: Request, bvid: str, cid: int | None, page: int = 1) -> int:
     if cid:
         return cid
@@ -313,6 +339,8 @@ async def video_stream(
     type: str = Query("audio", pattern="^(audio|video|video-only)$"),
     qn: int | None = None,
     audioQn: int | None = None,
+    video_index: int = Query(0, ge=0, le=2),
+    audio_index: int = Query(0, ge=0, le=2),
     bangumi: bool = False,
     page: int = Query(1, ge=1),
     ep_id: int = Query(0, ge=0),
@@ -328,17 +356,18 @@ async def video_stream(
     if type == "audio":
         stream = _pick_audio(play, audioQn)
         if stream:
-            target = stream.get("url") or ""
+            target = _stream_candidate(stream, audio_index)
             kind = f"audio-{stream.get('id')}"
     elif type == "video-only":
         stream = _pick_video(play, qn)
         if stream:
-            target = stream.get("url") or ""
+            target = _stream_candidate(stream, video_index)
             kind = f"video-{stream.get('id')}"
     else:
         durl = play.get("durl") or []
-        if durl:
-            target = durl[0].get("url") or ""
+        direct = next((item for item in durl if _stream_candidates(item)), None)
+        if direct:
+            target = _stream_candidate(direct, video_index)
             kind = "video-muxed"
     if not target:
         raise HTTPException(
@@ -585,6 +614,8 @@ async def video_mpd(
     cid: int = Query(..., ge=1),
     qn: int | None = None,
     audio: int | None = None,
+    video_index: int | None = Query(None, ge=0, le=2),
+    audio_index: int | None = Query(None, ge=0, le=2),
     bangumi: bool = False,
     ep_id: int = Query(0, ge=0),
 ):
@@ -614,7 +645,7 @@ async def video_mpd(
     duration = max(1, int(play.get("duration") or chosen_video.get("duration") or 0))
     e = saxutils.escape
 
-    def representation(rep: dict[str, Any], kind: str) -> str:
+    def representation(rep: dict[str, Any], kind: str, candidate_index: int | None = None) -> str:
         if rep.get("indexRange") in ("0-0", "", None):
             return ""
         attrs = [
@@ -632,23 +663,32 @@ async def video_mpd(
             attrs.append('audioSamplingRate="44100"')
         init = rep.get("initRange") or "0-0"
         index = rep.get("indexRange") or "0-0"
+        urls = _stream_candidates(rep)
+        if candidate_index is not None:
+            urls = urls[candidate_index : candidate_index + 1]
+        if not urls:
+            return ""
+        base_urls = "".join(f"<BaseURL>{e(url)}</BaseURL>" for url in urls)
         return (
             f"<Representation {' '.join(attrs)}>"
-            f"<BaseURL>{e(str(rep.get('url') or ''))}</BaseURL>"
-            f'<SegmentBase indexRange="{e(index)}"><Initialization range="{e(init)}"/></SegmentBase>'
-            f"</Representation>"
+            + base_urls
+            + f'<SegmentBase indexRange="{e(index)}"><Initialization range="{e(init)}"/></SegmentBase>'
+            + "</Representation>"
         )
 
-    video_reps = [representation(v, "video") for v in pool]
+    video_reps = [representation(v, "video", video_index) for v in pool]
     video_reps = [r for r in video_reps if r]
     if not video_reps:
         raise HTTPException(status_code=409, detail={"code": "no_dash", "message": "视频流缺少字节范围信息"})
     audio_reps = []
     if chosen_audio:
-        audio_reps = [representation(chosen_audio, "audio")]
+        audio_reps = [representation(chosen_audio, "audio", audio_index)]
         if not audio_reps[0]:
-            alt = next((a for a in audios if a.get("indexRange") not in ("0-0", "", None)), None)
-            audio_reps = [representation(alt, "audio")] if alt else []
+            if audio_index is None:
+                alt = next((a for a in audios if a.get("indexRange") not in ("0-0", "", None)), None)
+                audio_reps = [representation(alt, "audio")] if alt else []
+            else:
+                audio_reps = []
     audio_set = (
         '<AdaptationSet mimeType="audio/mp4" segmentAlignment="true" startWithSAP="1" lang="und">'
         + "".join(audio_reps)
