@@ -213,6 +213,9 @@ async def health(request: Request):
     ffmpeg = shutil.which(settings.ffmpeg_bin) or (
         Path(settings.ffmpeg_bin).exists() if "/" in settings.ffmpeg_bin else None
     )
+    ffprobe = shutil.which(settings.ffprobe_bin) or (
+        Path(settings.ffprobe_bin).exists() if "/" in settings.ffprobe_bin else None
+    )
 
     asr = runtime_settings.probe(settings, store)
     return {
@@ -220,6 +223,7 @@ async def health(request: Request):
         "name": settings.app_name,
         "version": settings.version,
         "ffmpeg": bool(ffmpeg),
+        "ffprobe": bool(ffprobe),
         "asr": {
             "provider": asr["provider"],
             "model": asr["model"],

@@ -27,13 +27,17 @@ const state = reactive({
   lang: ''
 })
 const job = ref(null)
+const pollError = ref('')
 const starting = ref(false)
 const castQualities = ref([])
 const castQn = ref(80)
 const castError = ref('')
 const castLoading = ref(false)
 const castPreview = ref(false)
-let timer = null
+let pollTimer = null
+let pollInFlight = false
+let pollFailures = 0
+let disposed = false
 
 const videos = computed(() => (state.formats && state.formats.videos) || [])
 const audios = computed(() => (state.formats && state.formats.audios) || [])
@@ -222,25 +226,38 @@ async function start() {
 }
 
 function watchJob(id) {
-  if (timer) clearInterval(timer)
-  timer = setInterval(async () => {
+  if (pollTimer) clearTimeout(pollTimer)
+  pollInFlight = false
+  pollFailures = 0
+  pollError.value = ''
+  const poll = async () => {
+    if (disposed || pollInFlight) return
+    pollInFlight = true
+    let terminal = false
     try {
       const data = await api.downloadJob(id)
+      if (disposed) return
+      pollFailures = 0
+      pollError.value = ''
       job.value = data
       if (['done', 'error', 'cancelled'].includes(data.status)) {
-        clearInterval(timer)
-        timer = null
+        terminal = true
         if (data.status === 'done') toast('下载完成', 'success')
         if (data.status === 'error') state.error = data.message || '下载失败'
       }
     } catch (err) {
-      if (!isAborted(err)) {
-        clearInterval(timer)
-        timer = null
-        state.error = err.message
+      if (isAborted(err) || disposed) return
+      pollFailures += 1
+      pollError.value = `进度读取暂时失败（第 ${pollFailures} 次），将继续重试`
+    } finally {
+      pollInFlight = false
+      if (!disposed && !terminal) {
+        const delay = Math.min(5000, 1000 * (pollFailures + 1))
+        pollTimer = setTimeout(poll, delay)
       }
     }
-  }, 1000)
+  }
+  poll()
 }
 
 async function cancel() {
@@ -254,7 +271,8 @@ async function cancel() {
 
 onMounted(load)
 onBeforeUnmount(() => {
-  if (timer) clearInterval(timer)
+  disposed = true
+  if (pollTimer) clearTimeout(pollTimer)
 })
 </script>
 
@@ -367,7 +385,8 @@ onBeforeUnmount(() => {
                 <span>{{ Math.round((job.progress || 0) * 100) }}%</span>
               </div>
               <div class="dl-track"><span :style="{ width: Math.max(2, Math.round((job.progress || 0) * 100)) + '%' }" /></div>
-              <p class="dl-hint">{{ job.message || '' }}</p>
+               <p class="dl-hint">{{ job.message || '' }}</p>
+               <p v-if="pollError" class="dl-hint">{{ pollError }}</p>
             </div>
           </template>
         </div>

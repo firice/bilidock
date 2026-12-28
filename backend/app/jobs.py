@@ -5,7 +5,7 @@ import traceback
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .store import Store
@@ -27,6 +27,7 @@ class JobContext:
     job_id: str
     store: Store
     cancelled: threading.Event
+    _last_progress: float = field(default=0.01, init=False, repr=False)
 
     def update(
         self,
@@ -37,7 +38,9 @@ class JobContext:
     ) -> None:
         fields: dict[str, Any] = {}
         if progress is not None:
-            fields["progress"] = max(0.0, min(1.0, float(progress)))
+            requested = max(0.0, min(1.0, float(progress)))
+            self._last_progress = max(self._last_progress, requested)
+            fields["progress"] = self._last_progress
         if stage is not None:
             fields["stage"] = stage
         if message is not None:
@@ -85,9 +88,10 @@ class JobManager:
             if event.is_set():
                 raise JobCancelled()
             result = runner(ctx, payload) or {}
-            if event.is_set():
-                raise JobCancelled()
-            self.store.update_job(job_id, status="done", stage="完成", message="", progress=1.0, result=result)
+            with self._lock:
+                if event.is_set():
+                    raise JobCancelled()
+                self.store.update_job(job_id, status="done", stage="完成", message="", progress=1.0, result=result)
         except JobCancelled:
             self.store.update_job(job_id, status="cancelled", stage="已取消", message="任务已取消")
         except Exception as exc:
@@ -106,15 +110,15 @@ class JobManager:
     def cancel(self, job_id: str) -> bool:
         with self._lock:
             event = self._events.get(job_id)
-        job = self.store.get_job(job_id)
-        if not job:
-            return False
-        if job["status"] in ("done", "error", "cancelled"):
-            return False
-        if event:
-            event.set()
-        self.store.update_job(job_id, stage="正在取消")
-        return True
+            job = self.store.get_job(job_id)
+            if not job:
+                return False
+            if job["status"] in ("done", "error", "cancelled"):
+                return False
+            if event:
+                event.set()
+            self.store.update_job(job_id, stage="正在取消")
+            return True
 
     def shutdown(self) -> None:
         for event in list(self._events.values()):

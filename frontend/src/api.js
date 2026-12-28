@@ -299,5 +299,6 @@ export const api = {
   downloadLocalModel: (model) => post('/api/asr/local-models/download', { model }),
   modelJob: (id, options) => get(`/api/asr/local-models/jobs/${enc(id)}`, null, { timeout: 0, ...options }),
 
-  downloadJobs: (options) => get('/api/download/jobs', { limit: 100 }, { timeout: 12000, ...options })
+  downloadJobs: ({ limit = 200, ...options } = {}) =>
+    get('/api/download/jobs', { limit }, { timeout: 12000, ...options })
 }

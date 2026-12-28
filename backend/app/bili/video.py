@@ -472,6 +472,7 @@ def _progressive_entry(
         "url": bilibili_media_proxied(raw, settings.secret_key),
         "rawUrl": raw,
         "backupUrls": [bilibili_media_proxied(u, settings.secret_key) for u in (item.get("backup_url") or [])],
+        "rawBackupUrls": [str(u) for u in (item.get("backup_url") or []) if str(u or "").strip()],
         "quality": quality,
         "desc": quality_desc(quality, meta.get("accept_quality"), meta.get("accept_description")) or f"{quality}P",
         "format": meta.get("format") or "",

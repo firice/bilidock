@@ -11,6 +11,7 @@ import pytest
 
 from app import downloads as downloads_module
 from app.downloads import Downloads
+from app.jobs import JobCancelled, JobContext
 from app.url_security import UnsafeUrl
 
 
@@ -383,6 +384,40 @@ def test_mixed_download_uses_safe_external_stream_helper(settings, store, ctx, m
     assert Path(result["path"]).stat().st_size == 2048
 
 
+def test_mixed_download_tries_backup_url_after_primary_failure(settings, store, ctx, monkeypatch):
+    downloads = Downloads(settings, None, store, None)
+    requested: list[str] = []
+    monkeypatch.setattr(downloads_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
+
+    async def progressive(*_args):
+        return {
+            "rawUrl": "https://upos-sz.bilivideo.com/main.mp4",
+            "rawBackupUrls": ["https://upos-sz-mirrorali.bilivideo.com/backup.mp4"],
+            "quality": 80,
+            "size": 2048,
+        }
+
+    async def download(url, destination, *, on_progress, **_kwargs):
+        requested.append(url)
+        if len(requested) == 1:
+            raise RuntimeError("primary CDN failed")
+        destination.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"v" * 2036)
+        on_progress(2048)
+        return 2048
+
+    monkeypatch.setattr(downloads, "_fetch_progressive", progressive)
+    monkeypatch.setattr(downloads_module, "_download_external_file", download)
+    result = downloads._run_mixed(ctx, {}, "BV1", 123, 80, "backup", 1, False)
+
+    assert result["transcoded"] is False
+    assert Path(result["path"]).exists()
+    assert requested == [
+        "https://upos-sz.bilivideo.com/main.mp4",
+        "https://upos-sz-mirrorali.bilivideo.com/backup.mp4",
+    ]
+
+
 def test_ffmpeg_download_refreshes_playurl_after_first_failure(settings, store, ctx, monkeypatch):
     calls: list[int] = []
     downloads = Downloads(settings, None, store, None)
@@ -402,10 +437,113 @@ def test_ffmpeg_download_refreshes_playurl_after_first_failure(settings, store, 
     assert len(calls) == 2
 
 
+def test_merged_download_accepts_multiplexed_durl(settings, store, ctx, monkeypatch):
+    calls = install_ffmpeg(monkeypatch)
+    downloads = Downloads(settings, None, store, None)
+    play_calls: list[int] = []
+    monkeypatch.setattr(downloads_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
+
+    async def durl_playurl(*_args):
+        play_calls.append(1)
+        return {
+            "dash": False,
+            "duration": 10,
+            "durl": [{"rawUrl": "https://upos-sz.bilivideo.com/mux.mp4", "quality": 80}],
+        }
+
+    monkeypatch.setattr(downloads, "_fetch_playurl", durl_playurl)
+    result = downloads._run(ctx, {"bvid": "BV1", "cid": 1, "qn": 80, "type": "merged", "title": "mux"})
+
+    command = calls[0]
+    assert command.count("-i") == 1
+    assert command[command.index("-map") + 1] == "0:v:0"
+    assert "0:a:0?" in command
+    assert result["cached"] is False
+    assert len(play_calls) == 1
+
+
+def test_durl_progress_uses_preview_stream_duration(settings, monkeypatch):
+    store = FakeStore()
+    ctx = JobContext("job", store, threading.Event())
+    install_ffmpeg(monkeypatch, ["out_time_us=500000000", "progress=end"])
+    downloads = Downloads(settings, None, store, None)
+
+    async def preview_playurl(*_args):
+        return {
+            "dash": False,
+            "duration": 4138,
+            "durl": [
+                {
+                    "rawUrl": "https://upos-sz.bilivideo.com/preview.mp4",
+                    "length": 1_000_300,
+                    "quality": 16,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(downloads, "_fetch_playurl", preview_playurl)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
+    downloads._run(ctx, {"bvid": "BV1", "cid": 1, "qn": 16, "type": "merged", "title": "preview"})
+
+    progress_updates = [update for update in store.updates if "progress" in update and "message" in update]
+    mid = next(update for update in progress_updates if "已下载 500s / 1000s" in update["message"])
+    assert 0.5 < mid["progress"] < 0.6
+    assert max(update["progress"] for update in store.updates if "progress" in update) == 0.99
+
+
+def test_ffmpeg_download_rotates_dash_backup_url(settings, store, ctx, monkeypatch):
+    calls: list[list[str]] = []
+    downloads = Downloads(settings, None, store, None)
+    monkeypatch.setattr(downloads, "_valid_media_output", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(downloads_module.time, "sleep", lambda _seconds: None)
+
+    def fake_popen(command, **_kwargs):
+        calls.append(list(command))
+        code = 1 if len(calls) == 1 else 0
+        if code == 0:
+            Path(command[-1]).write_bytes(b"0" * 4096)
+        return FakePopen(list(command), ["temporary CDN failure"], code)
+
+    monkeypatch.setattr(downloads_module, "subprocess", FakeSubprocess(fake_popen))
+
+    async def playurl(*_args):
+        return {
+            "dash": True,
+            "duration": 10,
+            "qualities": [
+                {
+                    "id": 80,
+                    "rawUrl": "https://upos-sz.bilivideo.com/main.m4s",
+                    "rawBackupUrls": ["https://upos-sz-mirrorali.bilivideo.com/backup.m4s"],
+                }
+            ],
+            "audios": [],
+        }
+
+    monkeypatch.setattr(downloads, "_fetch_playurl", playurl)
+    result = downloads._run(ctx, {"bvid": "BV1", "cid": 1, "qn": 80, "type": "vonly", "title": "backup"})
+
+    assert result["cached"] is False
+    inputs = [command[command.index("-i") + 1] for command in calls]
+    assert inputs == [
+        "https://upos-sz.bilivideo.com/main.m4s",
+        "https://upos-sz-mirrorali.bilivideo.com/backup.m4s",
+    ]
+
+
 def test_ffmpeg_input_uses_supported_seekable_option():
     args = downloads_module._ffmpeg_input_args("https://cdn.example.com/video.m4s", "User-Agent: test\r\n")
     assert args[args.index("-seekable") + 1] == "0"
     assert "-http_seekable" not in args
+
+
+def test_job_progress_never_moves_back_during_retry():
+    store = FakeStore()
+    ctx = JobContext("job", store, threading.Event())
+    ctx.update(progress=0.18)
+    ctx.update(stage="retry", progress=0.04)
+    assert store.updates[-1]["progress"] == 0.18
 
 
 def test_media_output_requires_requested_tracks_and_probe_duration(settings, store, tmp_path, monkeypatch):
@@ -514,6 +652,48 @@ def test_hls_download_reports_remux_failure(settings, store, ctx, monkeypatch, t
     with pytest.raises(RuntimeError, match="m3u8 转存失败"):
         downloads._run_hls(ctx, {}, "BV1", 1, 80, "测试视频", 1)
     assert not workdir.exists()
+
+
+def test_hls_cancel_raises_job_cancelled(settings, store, ctx, monkeypatch, tmp_path, offline):
+    install_ffmpeg(monkeypatch, lines=["out_time_us=1"])
+    workdir = tmp_path / "cast-dl" / "BV1.1.80"
+    cast = FakeCastService(workdir)
+    ctx.cancelled.set()
+    downloads = Downloads(settings, None, store, None, cast_provider=lambda: cast)
+
+    with pytest.raises(JobCancelled):
+        downloads._run_hls(ctx, {}, "BV1", 1, 80, "测试视频", 1)
+    assert not workdir.exists()
+
+
+def test_remux_cancel_cleans_temporary_output(settings, ctx, monkeypatch, tmp_path):
+    downloads = Downloads(settings, None, FakeStore(), None)
+    playlist = tmp_path / "download.m3u8"
+    playlist.write_text("#EXTM3U\n", encoding="utf-8")
+    out = tmp_path / "out.mp4"
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+            self.stdout = self._lines()
+
+        def _lines(self):
+            ctx.cancelled.set()
+            yield "out_time_us=1"
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.returncode = self.returncode if self.returncode is not None else 0
+            return self.returncode
+
+    proc = Proc()
+    monkeypatch.setattr(downloads_module.subprocess, "Popen", lambda *_args, **_kwargs: proc)
+    with pytest.raises(JobCancelled):
+        downloads._remux(ctx, playlist, out, 10)
+    assert not out.exists()
+    assert not list(Path(settings.tmp_dir).glob("dl-*.mp4"))
 
 
 def test_hls_download_retries_after_cast_failure(settings, store, ctx, monkeypatch, tmp_path, offline):

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import io
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -240,6 +242,305 @@ async def test_cast_spawn_reports_missing_ffmpeg_and_cleans_workdir(settings, mo
         await service.ensure("BV1xx411c7mD", 1, 80)
 
     assert not (tmp_path / "cast" / "BV1xx411c7mD.1.80").exists()
+
+
+async def test_cast_stderr_drains_to_bounded_tail(settings, monkeypatch, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    payload = b"prefix\n" + (b"x" * (cast_mod.STDERR_TAIL_BYTES + 128)) + b"final tail\n"
+
+    async def fake_playurl(bvid: str, cid: int, **kwargs) -> dict:
+        return _dash_payload()
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+            self.stderr = io.BytesIO(payload)
+            self.killed = False
+            self.waited = False
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return self.returncode
+
+    proc = Proc()
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return proc
+
+    service._playurl = fake_playurl
+    monkeypatch.setattr(cast_mod.subprocess, "Popen", fake_popen)
+
+    session = await service.ensure("BV1xx411c7mD", 4, 80)
+    thread = session["stderrThread"]
+    assert thread is not None
+    thread.join(1)
+    assert captured["kwargs"]["stderr"] is cast_mod.subprocess.PIPE
+    assert len(session["stderrTail"]) <= cast_mod.STDERR_TAIL_BYTES
+    assert bytes(session["stderrTail"]).endswith(b"final tail\n")
+    service.close_all()
+
+
+async def test_cast_spawn_maps_durl_only_to_single_input_hls(settings, monkeypatch, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    captured = {}
+
+    async def fake_playurl(bvid: str, cid: int, **kwargs) -> dict:
+        return {
+            "dash": False,
+            "duration": 4138,
+            "durl": [{"rawUrl": "https://cdn.example/video.mp4", "quality": 80, "length": 2000}],
+        }
+
+    class Proc(FakeProc):
+        def __init__(self):
+            super().__init__()
+            self.stderr = io.BytesIO()
+
+    proc = Proc()
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return proc
+
+    service._playurl = fake_playurl
+    monkeypatch.setattr(cast_mod.subprocess, "Popen", fake_popen)
+    session = await service.ensure("BV1xx411c7mD", 8, 80)
+
+    cmd = captured["cmd"]
+    assert cmd.count("-i") == 1
+    assert "https://cdn.example/video.mp4" in cmd
+    assert "0:v:0" in cmd
+    assert "0:a:0?" in cmd
+    assert "1:a:0" not in cmd
+    assert session["qn"] == 80
+    assert session["duration"] == 2
+    service.close_all()
+
+
+async def test_cast_durl_skips_empty_first_item(settings, monkeypatch, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    captured = {}
+
+    async def fake_playurl(bvid: str, cid: int, **kwargs) -> dict:
+        return {
+            "dash": False,
+            "durl": [
+                {},
+                {"url": "https://cdn.example/video.mp4", "quality": 80},
+            ],
+        }
+
+    class Proc(FakeProc):
+        def __init__(self):
+            super().__init__()
+            self.stderr = io.BytesIO()
+
+    service._playurl = fake_playurl
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return Proc()
+
+    monkeypatch.setattr(cast_mod.subprocess, "Popen", fake_popen)
+    await service.ensure("BV1xx411c7mD", 10, 80)
+    assert "https://cdn.example/video.mp4" in captured["cmd"]
+    service.close_all()
+
+
+async def test_cast_wait_playlist_rotates_durl_backup(settings, monkeypatch, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    commands: list[list[str]] = []
+
+    async def fake_playurl(bvid: str, cid: int, **kwargs) -> dict:
+        return {
+            "dash": False,
+            "durl": [
+                {
+                    "url": "https://cdn.example/primary.mp4",
+                    "backup_url": ["https://cdn.example/backup.mp4"],
+                    "quality": 80,
+                    "length": 4000,
+                }
+            ],
+        }
+
+    service._playurl = fake_playurl
+
+    def fake_popen(cmd, **kwargs):
+        commands.append(list(cmd))
+        proc = FakeProc(1 if len(commands) == 1 else 0)
+        if len(commands) == 2:
+            playlist = Path(cmd[-1])
+            playlist.parent.mkdir(parents=True, exist_ok=True)
+            playlist.write_text("#EXTM3U\n#EXTINF:4,\nseg00000.ts\n", encoding="utf-8")
+            segment = Path(cmd[cmd.index("-hls_segment_filename") + 1].replace("%05d", "00000"))
+            segment.write_bytes(b"segment")
+        return proc
+
+    monkeypatch.setattr(cast_mod.subprocess, "Popen", fake_popen)
+    key = "BV1xx411c7mD.11.80"
+    await service.ensure("BV1xx411c7mD", 11, 80)
+    playlist = await service.wait_playlist(key, timeout=2)
+    assert len(commands) == 2
+    assert "https://cdn.example/backup.mp4" in commands[1]
+    assert playlist.exists()
+    service.close_all()
+
+
+async def test_cast_wait_playlist_failure_cleans_session_and_keeps_stderr_tail(settings, monkeypatch, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    error_tail = b"decoder failed: bad input\n"
+
+    class Proc:
+        def __init__(self):
+            self.returncode = 1
+            self.stderr = io.BytesIO(error_tail)
+            self.waited = False
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return self.returncode
+
+    async def fake_playurl(bvid: str, cid: int, **kwargs) -> dict:
+        return _dash_payload()
+
+    proc = Proc()
+    service._playurl = fake_playurl
+    monkeypatch.setattr(cast_mod.subprocess, "Popen", lambda *args, **kwargs: proc)
+
+    key = "BV1xx411c7mD.5.80"
+    await service.ensure("BV1xx411c7mD", 5, 80)
+    with pytest.raises(cast_mod.CastError, match="decoder failed: bad input"):
+        await service.wait_playlist(key, timeout=1)
+
+    assert key not in service._sessions
+    assert proc.waited is True
+    assert proc.stderr.closed is True
+    assert not (tmp_path / "cast" / key).exists()
+
+
+async def test_cast_wait_playlist_timeout_drops_only_current_session(settings, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    key = "BV1xx411c7mD.6.80"
+    workdir = Path(service._root) / key
+    workdir.mkdir(parents=True)
+
+    proc = FakeProc()
+    proc.returncode = None
+    service._sessions[key] = {
+        "key": key,
+        "dir": workdir,
+        "proc": proc,
+        "qn": 80,
+        "label": "1080P 高清",
+        "codec": "avc1",
+        "duration": 10,
+        "createdAt": time.time(),
+        "usedAt": time.time(),
+    }
+
+    with pytest.raises(cast_mod.CastError, match="封装超时"):
+        await service.wait_playlist(key, timeout=0)
+
+    assert key not in service._sessions
+    assert proc.killed is True
+    assert not workdir.exists()
+
+
+async def test_cast_wait_playlist_cancel_drops_session(settings, tmp_path, monkeypatch):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    key = "BV1xx411c7mD.9.80"
+    workdir = Path(service._root) / key
+    workdir.mkdir(parents=True)
+    proc = FakeProc()
+    proc.returncode = None
+    service._sessions[key] = {
+        "key": key,
+        "dir": workdir,
+        "proc": proc,
+        "qn": 80,
+        "label": "1080P 高清",
+        "codec": "avc1",
+        "duration": 10,
+        "createdAt": time.time(),
+        "usedAt": time.time(),
+    }
+
+    async def cancel_sleep(_seconds):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(cast_mod.asyncio, "sleep", cancel_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await service.wait_playlist(key, timeout=5)
+    assert key not in service._sessions
+    assert proc.killed is True
+    assert not workdir.exists()
+
+
+async def test_cast_wait_playlist_does_not_drop_replacement_session(settings, tmp_path):
+    service = cast_mod.CastService(settings, None, root=tmp_path / "cast")
+    key = "BV1xx411c7mD.7.80"
+    old_dir = Path(service._root) / key
+    old_dir.mkdir(parents=True)
+    new_dir = Path(service._root) / (key + "-new")
+    new_dir.mkdir(parents=True)
+
+    replacement = {
+        "key": key,
+        "dir": new_dir,
+        "proc": FakeProc(0),
+        "qn": 80,
+        "label": "1080P 高清",
+        "codec": "avc1",
+        "duration": 10,
+        "createdAt": time.time(),
+        "usedAt": time.time(),
+    }
+
+    class SwappingProc(FakeProc):
+        def __init__(self):
+            super().__init__(1)
+            self.swapped = False
+
+        def poll(self):
+            if not self.swapped:
+                self.swapped = True
+                service._sessions[key] = replacement
+            return self.returncode
+
+    old_proc = SwappingProc()
+    service._sessions[key] = {
+        "key": key,
+        "dir": old_dir,
+        "proc": old_proc,
+        "qn": 80,
+        "label": "1080P 高清",
+        "codec": "avc1",
+        "duration": 10,
+        "createdAt": time.time(),
+        "usedAt": time.time(),
+    }
+
+    with pytest.raises(cast_mod.CastError, match="封装失败"):
+        await service.wait_playlist(key, timeout=1)
+
+    assert service._sessions[key] is replacement
+    assert old_proc.killed is False
+    service.close_all()
+    assert not new_dir.exists()
 
 
 async def test_cast_segment_served_after_ffmpeg_finished(api, app):
@@ -511,4 +812,27 @@ def test_cancelled_queued_job_never_runs(store):
 
     assert final is not None
     assert final["status"] == "cancelled"
+
+
+def test_cancel_race_does_not_mark_done_after_cancel(store):
+    manager = JobManager(store, max_workers=1)
+    started = threading.Event()
+    gate = threading.Event()
+
+    def runner(_ctx, _payload):
+        started.set()
+        gate.wait(2)
+        return {"ok": True}
+
+    job = manager.submit("download", {}, runner)
+    assert started.wait(2)
+    assert manager.cancel(job["id"]) is True
+    gate.set()
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        current = store.get_job(job["id"])
+        if current and current["status"] in ("done", "cancelled"):
+            break
+        time.sleep(0.01)
+    assert store.get_job(job["id"])["status"] == "cancelled"
     manager.shutdown()

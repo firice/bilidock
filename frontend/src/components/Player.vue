@@ -36,6 +36,7 @@ const currentQn = ref(0)
 const currentAudio = ref(0)
 const audioOnly = ref(typeof window !== 'undefined' && window.localStorage.getItem('bilidock.playback-mode') === 'audio')
 const compat = ref({ active: false, progress: 0, message: '' })
+const sourceMode = ref('')
 const danmakuCount = ref(0)
 const danmakuLoaded = ref(false)
 const timeLabel = ref('00:00')
@@ -64,6 +65,13 @@ let unmounted = false
 let cancelled = false
 let loadGeneration = 0
 let sponsorLoadGeneration = 0
+let sourceRequestGeneration = 0
+let fallbackAttemptGeneration = -1
+let hlsStallTimer = null
+let hlsStallActive = false
+let lastHlsProgress = 0
+const HLS_STALL_TIMEOUT_MS = 13000
+const COMPAT_WAIT_TIMEOUT_MS = 15 * 60 * 1000
 
 const prefs = computed(() => store.prefs)
 const qualities = computed(() => (play.value && play.value.qualities) || [])
@@ -71,10 +79,15 @@ const audios = computed(() => (play.value && play.value.audios) || [])
 const isDash = computed(() => Boolean(play.value && play.value.dash))
 const modeLabel = computed(() => {
   if (audioOnly.value) return '仅音频'
-  if (directPlaying.value) return '直链 MP4'
-  if (compat.value.active) return '兼容模式'
-  if (isDash.value) return 'DASH'
+  if (sourceMode.value === 'hls') return 'HLS'
+  if (sourceMode.value === 'dash') return 'DASH'
+  if (sourceMode.value === 'compat') return '兼容模式'
   return '单流直连'
+})
+const settingsSourceMode = computed(() => {
+  if (audioOnly.value) return ''
+  // PlayerSettings currently groups HLS with its single-stream direct mode.
+  return sourceMode.value || 'direct'
 })
 const danmakuAvailable = computed(() => danmakuCount.value > 0)
 const sponsorStatus = computed(() => {
@@ -122,7 +135,10 @@ function scheduleAudioRefresh() {
 
 async function applySource({ resume = true } = {}) {
   if (!play.value) return
-  directPlaying.value = false
+  sourceRequestGeneration += 1
+  clearHlsStallWatchdog()
+  hlsStallActive = false
+  compat.value = { active: false, progress: 0, message: '' }
   const time = resume ? currentTime() : 0
   if (time > 0) pendingSeek = time
   emit('switching', true)
@@ -138,7 +154,7 @@ async function applySource({ resume = true } = {}) {
     } else {
       const durl = (play.value.durl || [])[0]
       if (!durl) throw new Error('没有可用的播放地址')
-      mount(durl.url, '')
+      mount(durl.url, isHlsUrl(durl.url) ? 'm3u8' : '')
     }
   } catch (err) {
     handleFatal(err)
@@ -246,9 +262,12 @@ function onSpeedLeave() {
   }
 }
 
-function mount(url, type) {
+function mount(url, type, explicitMode = '') {
   destroyArt()
   if (!stage.value) return
+  sourceMode.value = resolveSourceMode(url, type, explicitMode)
+  hlsStallActive = false
+  lastHlsProgress = 0
   art = player.mount(stage.value, {
     url,
     type,
@@ -268,9 +287,12 @@ function mount(url, type) {
   applySpeed(speed.value, { persist: false })
   if (danmakuItems.length) pushDanmaku(danmakuItems)
   if (subtitleKey.value) applySubtitle(subtitleKey.value)
+  lastHlsProgress = Number(art.currentTime) || 0
 }
 
 function destroyArt() {
+  clearHlsStallWatchdog()
+  hlsStallActive = false
   if (audioRefreshTimer) { clearTimeout(audioRefreshTimer); audioRefreshTimer = null }
   if (!art) return
   art = null
@@ -295,6 +317,74 @@ function currentTime() {
   return Number.isFinite(value) ? value : 0
 }
 
+function isHlsUrl(url) {
+  return /\.m3u8(?:[?#]|$)/i.test(String(url || ''))
+}
+
+function resolveSourceMode(url, type, explicitMode = '') {
+  if (explicitMode) return explicitMode
+  if (type === 'mpd') return 'dash'
+  if (type === 'm3u8' || isHlsUrl(url)) return 'hls'
+  if (compat.value.active) return 'compat'
+  return 'direct'
+}
+
+function updateDurationLabel() {
+  const mediaDuration = art ? Number(art.duration) : NaN
+  const detailDuration = Number(props.detail.duration)
+  const duration = Number.isFinite(mediaDuration) && mediaDuration > 0
+    ? mediaDuration
+    : Number.isFinite(detailDuration) && detailDuration > 0 ? detailDuration : 0
+  durationLabel.value = formatDuration(duration)
+}
+
+function clearHlsStallWatchdog() {
+  if (hlsStallTimer !== null) clearTimeout(hlsStallTimer)
+  hlsStallTimer = null
+}
+
+function armHlsStallWatchdog() {
+  if (hlsStallTimer !== null || !art || !art.video || art.video.paused || sourceMode.value !== 'hls') return
+  const generation = sourceRequestGeneration
+  hlsStallTimer = setTimeout(() => {
+    hlsStallTimer = null
+    if (generation !== sourceRequestGeneration || !hlsStallActive || !art || !art.video || art.video.paused || sourceMode.value !== 'hls' || cancelled) return
+    fallbackCompat('HLS 播放等待超时').catch(() => {})
+  }, HLS_STALL_TIMEOUT_MS)
+}
+
+function onHlsWaiting() {
+  if (sourceMode.value !== 'hls' || !art || !art.video) return
+  if (art.video.paused) {
+    clearHlsStallWatchdog()
+    hlsStallActive = false
+    return
+  }
+  hlsStallActive = true
+  armHlsStallWatchdog()
+}
+
+function onHlsPlaying() {
+  hlsStallActive = false
+  clearHlsStallWatchdog()
+  if (art) lastHlsProgress = Number(art.currentTime) || lastHlsProgress
+}
+
+function noteHlsProgress(time) {
+  if (sourceMode.value !== 'hls') return
+  if (!art || !art.video || art.video.paused) {
+    hlsStallActive = false
+    clearHlsStallWatchdog()
+    lastHlsProgress = time
+    return
+  }
+  if (time > lastHlsProgress + 0.05) {
+    lastHlsProgress = time
+    clearHlsStallWatchdog()
+    if (hlsStallActive) armHlsStallWatchdog()
+  }
+}
+
 function seekTo(seconds) {
   pendingSeek = Math.max(0, Number(seconds) || 0)
   if (art && art.duration) {
@@ -305,7 +395,11 @@ function seekTo(seconds) {
 
 function bindEvents() {
   if (!art) return
+  const boundArt = art
+  const boundGeneration = sourceRequestGeneration
+  const isCurrent = () => art === boundArt && boundGeneration === sourceRequestGeneration && !cancelled
   art.on('ready', () => {
+    if (!isCurrent()) return
     syncCurrentLoop()
     if (pendingSeek > 1) {
       try {
@@ -316,14 +410,19 @@ function bindEvents() {
     }
     const target = pendingSeek
     pendingSeek = 0
-    durationLabel.value = formatDuration(art.duration || props.detail.duration || 0)
+    updateDurationLabel()
     if (target > 0) {
       try { art.currentTime = Math.min(target, Math.max(0, (art.duration || target) - 0.4)) } catch {}
     }
     if (props.autoplay) art.play().catch(() => {})
   })
-  art.on('video:timeupdate', onTimeUpdate)
+  art.on('video:timeupdate', () => { if (isCurrent()) onTimeUpdate() })
+  art.on('video:waiting', () => { if (isCurrent()) onHlsWaiting() })
+  art.on('video:stalled', () => { if (isCurrent()) onHlsWaiting() })
+  art.on('video:playing', () => { if (isCurrent()) onHlsPlaying() })
+  art.on('video:play', () => { if (isCurrent()) onHlsPlaying() })
   art.on('video:ended', () => {
+    if (!isCurrent()) return
     saveProgress(true)
     if (sleepMinutes.value === -1) {
       sleepMinutes.value = 0
@@ -337,21 +436,34 @@ function bindEvents() {
     }
     startAutoNext()
   })
-  art.on('pause', () => saveProgress(true))
-  art.on('video:loadedmetadata', () => {
-    durationLabel.value = formatDuration(art.duration || props.detail.duration || 0)
+  art.on('pause', () => {
+    if (!isCurrent()) return
+    hlsStallActive = false
+    clearHlsStallWatchdog()
+    saveProgress(true)
+  })
+  art.on('video:loadedmetadata', () => { if (isCurrent()) updateDurationLabel() })
+  art.on('hls-error', () => {
+    if (isCurrent() && sourceMode.value === 'hls' && !audioOnly.value) fallbackCompat('HLS 播放失败').catch(() => {})
   })
   art.on('dash-error', () => {
-    if (!compat.value.active && !audioOnly.value) fallbackCompat('DASH 播放失败')
+    if (isCurrent() && sourceMode.value === 'dash' && !compat.value.active && !audioOnly.value) fallbackCompat('DASH 播放失败').catch(() => {})
   })
   art.on('video:error', () => {
-    if (audioOnly.value && !cancelled) applySource().catch(() => {})
+    if (!isCurrent()) return
+    if (sourceMode.value === 'hls' && !audioOnly.value) {
+      fallbackCompat('HLS 播放失败').catch(() => {})
+    } else if (audioOnly.value) {
+      applySource().catch(() => {})
+    }
   })
 }
 
 function onTimeUpdate() {
   if (!art) return
   const time = Number(art.currentTime) || 0
+  updateDurationLabel()
+  noteHlsProgress(time)
 
   if (autoNext.value && art.duration && time < Number(art.duration) - 2) clearAutoNext()
   timeLabel.value = formatDuration(time)
@@ -542,7 +654,12 @@ function applySubtitle(key) {
 }
 
 async function fallbackCompat(reason) {
-  if (compat.value.active || cancelled) return
+  const generation = sourceRequestGeneration
+  if (compat.value.active || cancelled || fallbackAttemptGeneration === generation) return
+  fallbackAttemptGeneration = generation
+  clearHlsStallWatchdog()
+  hlsStallActive = false
+  sourceMode.value = 'compat'
 
   compat.value = { active: true, progress: 0.35, message: reason + '，正在尝试免转码直链…' }
   try {
@@ -550,15 +667,16 @@ async function fallbackCompat(reason) {
       cid: props.cid,
       qn: currentQn.value || prefs.value.quality || 80
     })
-    if (data && data.url && !cancelled) {
+    if (generation !== sourceRequestGeneration || cancelled) return
+    if (data && data.url) {
       compat.value = { active: true, progress: 1, message: '已切换到直链（免转码）' }
-      mount(data.url, '')
+      mount(data.url, '', 'compat')
       return
     }
   } catch {
 
   }
-  if (cancelled) return
+  if (generation !== sourceRequestGeneration || cancelled) return
   compat.value = { active: true, progress: 0, message: reason + '，正在切换服务器合并模式…' }
   destroyArt()
   try {
@@ -572,23 +690,28 @@ async function fallbackCompat(reason) {
       page: pageOfCid(),
       bangumi: props.bangumi
     })
-    await waitJob(job.id)
+    if (generation !== sourceRequestGeneration || cancelled) return
+    await waitJob(job.id, generation)
   } catch (err) {
+    if (generation !== sourceRequestGeneration || cancelled) return
     compat.value.active = false
     handleFatal(err)
   }
 }
 
-function waitJob(id) {
+function waitJob(id, generation = sourceRequestGeneration) {
+  const startedAt = Date.now()
   return new Promise((resolve, reject) => {
     const tick = async () => {
-      if (cancelled) return reject(new Error('已取消'))
+      if (cancelled || generation !== sourceRequestGeneration) return reject(new Error('已取消'))
+      if (Date.now() - startedAt > COMPAT_WAIT_TIMEOUT_MS) return reject(new Error('兼容模式等待超时，请到下载中心查看任务'))
       try {
         const job = await api.downloadJob(id)
+        if (cancelled || generation !== sourceRequestGeneration) return reject(new Error('已取消'))
         compat.value.progress = Number(job.progress) || 0
         if (job.status === 'done') {
           compat.value = { active: true, progress: 1, message: '已切换兼容模式' }
-          mount(api.downloadFileUrl(id), '')
+          mount(api.downloadFileUrl(id), '', 'compat')
           if (pendingSeek > 1 && art) {
             art.on('ready', () => {
               try {
@@ -642,6 +765,11 @@ function pickStreams() {
 
 async function load() {
   const generation = ++loadGeneration
+  sourceRequestGeneration += 1
+  clearHlsStallWatchdog()
+  hlsStallActive = false
+  sourceMode.value = ''
+  compat.value = { active: false, progress: 0, message: '' }
   loading.value = true
   error.value = ''
   cancelled = false
@@ -769,7 +897,6 @@ function toggleDanmaku() {
 
 const castOpen = ref(false)
 const castBusy = ref(false)
-const directPlaying = ref(false)
 
 const sleepMinutes = ref(0)
 const sleepLeft = ref(0)
@@ -828,14 +955,14 @@ function openCast() {
 }
 
 async function playDirect(url) {
+  sourceRequestGeneration += 1
+  clearHlsStallWatchdog()
+  hlsStallActive = false
   const resumeAt = currentTime()
   pendingSeek = resumeAt > 1 ? resumeAt : pendingSeek
   compat.value = { active: false, progress: 0, message: '' }
-  directPlaying.value = true
-
-  const isHls = /\.m3u8(\?|$)/i.test(url)
+  const isHls = isHlsUrl(url)
   mount(url, isHls ? 'm3u8' : '')
-  directPlaying.value = !isHls
   toast(isHls ? '已切到直封 HLS（不转码，音画一体）' : '已切到免转码直链（音画一体，无转码）', 'info', 2600)
 }
 
@@ -1011,7 +1138,7 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
 
     <div class="player-bar">
       <div class="bar-left">
-        <span class="mode-tag" :class="{ blue: modeLabel === 'DASH' || directPlaying }">{{ modeLabel }}</span>
+        <span class="mode-tag" :class="{ blue: sourceMode === 'dash' || sourceMode === 'direct' }">{{ modeLabel }}</span>
         <span class="bar-time">{{ timeLabel }} / {{ durationLabel }}</span>
         <span v-if="sleepLabel" class="mode-tag pink" :title="'睡眠定时已开启，点击取消'" @click="setSleepTimer(0)">
           {{ sleepLabel }}
@@ -1109,7 +1236,7 @@ defineExpose({ seekTo, currentTime, toggleDanmaku })
       :subtitles="subtitles"
       :current-subtitle="subtitleKey"
       :prefs="prefs"
-      :source-mode="isDash ? 'dash' : compat.active ? 'compat' : 'direct'"
+      :source-mode="settingsSourceMode"
       :audio-only="audioOnly"
       :loading="loading"
       :sleep-minutes="sleepMinutes"

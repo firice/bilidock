@@ -75,6 +75,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
           </div>
           <div class="settings-head-meta">
             <span v-if="sourceMode === 'dash'" class="mode-tag blue">DASH</span>
+            <span v-else-if="sourceMode === 'hls'" class="mode-tag blue">HLS</span>
             <span v-else-if="sourceMode === 'compat'" class="mode-tag pink">兼容模式</span>
             <span v-else-if="sourceMode === 'direct'" class="mode-tag pink">单流直连</span>
             <span v-else class="mode-tag">音频模式</span>

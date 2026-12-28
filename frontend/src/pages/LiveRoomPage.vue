@@ -79,6 +79,7 @@ function mountPlayer() {
       type,
       poster: (data.value && data.value.cover) || '',
       autoplay: store.prefs.autoplay !== false,
+      isLive: true,
       danmaku: false
     })
     art.on('hls-ready', () => {

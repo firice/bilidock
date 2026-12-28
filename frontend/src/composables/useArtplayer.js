@@ -49,42 +49,63 @@ export function useArtplayer() {
           const hls = new Hls({
             enableWorker: true,
 
-            lowLatencyMode: true,
-            liveSyncDurationCount: 3,
-            liveMaxLatencyDurationCount: 6,
+            lowLatencyMode: Boolean(options.isLive),
+            ...(options.isLive ? { liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 5 } : {}),
             maxBufferLength: 20,
             maxMaxBufferLength: 40,
             backBufferLength: 30,
-            manifestLoadingMaxRetry: 4,
-            levelLoadingMaxRetry: 6,
-            fragLoadingMaxRetry: 8,
-            fragLoadingRetryDelay: 500
+            manifestLoadPolicy: {
+              default: {
+                maxTimeToFirstByteMs: 10000,
+                maxLoadTimeMs: 10000,
+                timeoutRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 3000 },
+                errorRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 3000 }
+              }
+            },
+            playlistLoadPolicy: {
+              default: {
+                maxTimeToFirstByteMs: 10000,
+                maxLoadTimeMs: 10000,
+                timeoutRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 3000 },
+                errorRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 5000 }
+              }
+            },
+            fragLoadPolicy: {
+              default: {
+                maxTimeToFirstByteMs: 12000,
+                maxLoadTimeMs: 12000,
+                timeoutRetry: { maxNumRetry: 2, retryDelayMs: 500, maxRetryDelayMs: 5000 },
+                errorRetry: { maxNumRetry: 3, retryDelayMs: 500, maxRetryDelayMs: 5000 }
+              }
+            }
           })
           engine = { kind: 'hls', player: hls, destroy: () => hls.destroy() }
-          let recoveries = 0
+          let mediaRecoveryTried = false
           hls.on(Hls.Events.ERROR, (_event, data) => {
-            if (!data || !data.fatal) return
+            if (!data || !data.fatal || !engine || engine.player !== hls) return
 
-            if (recoveries < 2) {
-              recoveries += 1
-              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                hls.recoverMediaError()
-              } else {
-                hls.startLoad()
-              }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveryTried) {
+              mediaRecoveryTried = true
+              hls.recoverMediaError()
               return
             }
-            owner.emit('hls-error', { ...data, recoveries })
+            owner.emit('hls-error', { ...data, recoveries: mediaRecoveryTried ? 1 : 0 })
           })
           hls.on(Hls.Events.MANIFEST_PARSED, () => owner.emit('hls-ready', { levels: hls.levels.length }))
           hls.on(Hls.Events.LEVEL_SWITCHED, () => owner.emit('hls-level', { index: hls.currentLevel }))
           hls.loadSource(url)
           hls.attachMedia(video)
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          const onError = () => owner.emit('hls-error', { type: 'mediaError', fatal: true, details: 'native HLS media error' })
+          video.addEventListener('error', onError)
           video.src = url
-          engine = { kind: 'native-hls', destroy: () => {} }
+          engine = {
+            kind: 'native-hls',
+            player: video,
+            destroy: () => video.removeEventListener('error', onError)
+          }
         } else {
-          owner.emit('hls-error', { type: 'unsupported', details: '当前浏览器不支持 HLS' })
+          setTimeout(() => owner.emit('hls-error', { type: 'unsupported', fatal: true, details: '当前浏览器不支持 HLS' }), 0)
         }
       },
       audio(video, url) {

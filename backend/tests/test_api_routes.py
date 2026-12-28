@@ -45,6 +45,7 @@ async def test_health_reports_capabilities(api: httpx.AsyncClient):
     assert body["ok"] is True
     assert body["name"] == "BiliDock"
     assert isinstance(body["ffmpeg"], bool)
+    assert isinstance(body["ffprobe"], bool)
     assert body["asr"]["provider"] == "none"
     assert body["asr"]["available"] is False
     assert "reason" in body["asr"]

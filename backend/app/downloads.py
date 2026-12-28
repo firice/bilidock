@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -91,6 +92,13 @@ def safe_bvid(bvid: str) -> str:
 
 def _ffmpeg_input_args(url: str, headers: str) -> list[str]:
     return [*_FFMPEG_RECONNECT_ARGS, "-headers", headers, "-i", url]
+
+
+def _stream_candidates(stream: dict[str, Any] | None) -> list[str]:
+    if not stream:
+        return []
+    urls = [stream.get("rawUrl"), *(stream.get("rawBackupUrls") or [])]
+    return list(dict.fromkeys(str(url).strip() for url in urls if str(url or "").strip()))
 
 
 def _external_headers(headers: dict[str, str] | None) -> dict[str, str]:
@@ -282,9 +290,22 @@ class Downloads:
         self, play: dict[str, Any], qn: int, audio_qn: int | None
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         if not play.get("dash"):
-            durl = (play.get("durl") or [{}])[0]
+            durls = [item for item in (play.get("durl") or []) if isinstance(item, dict)]
+            durl = next((item for item in durls if _stream_candidates(item)), durls[0] if durls else {})
             quality = int(durl.get("quality") or play.get("quality") or qn)
-            return {"rawUrl": durl.get("rawUrl"), "url": durl.get("url"), "id": quality}, None
+            try:
+                length_ms = float(durl.get("length") or 0)
+            except TypeError, ValueError:
+                length_ms = 0
+            if not math.isfinite(length_ms) or length_ms < 0:
+                length_ms = 0
+            return {
+                "rawUrl": durl.get("rawUrl"),
+                "rawBackupUrls": list(durl.get("rawBackupUrls") or []),
+                "url": durl.get("url"),
+                "id": quality,
+                "duration": length_ms / 1000 if length_ms > 0 else 0,
+            }, None
         videos = play.get("qualities") or []
         if not videos:
             raise RuntimeError("没有可用的视频流")
@@ -354,11 +375,12 @@ class Downloads:
                 if attempt:
                     ctx.update(
                         stage="重新获取直链",
-                        progress=0.04,
                         message=f"直链 CDN 失败，正在重试第 {attempt + 1} 次",
                     )
                     time.sleep(min(2**attempt, 4))
-                return self._run_mixed_once(ctx, payload, bvid, cid, qn, title, page, bangumi, ep_id)
+                return self._run_mixed_once(
+                    ctx, payload, bvid, cid, qn, title, page, bangumi, ep_id, candidate_index=attempt
+                )
             except JobCancelled:
                 raise
             except Exception as exc:
@@ -378,11 +400,12 @@ class Downloads:
         page: int,
         bangumi: bool,
         ep_id: int = 0,
+        candidate_index: int = 0,
     ) -> dict[str, Any]:
 
         ctx.update(stage="获取直链", progress=0.05)
         stream = asyncio.run(self._fetch_progressive(bvid, cid, qn, bangumi, ep_id))
-        if not stream or not stream.get("rawUrl"):
+        if not stream or not _stream_candidates(stream):
             raise RuntimeError("该视频没有免转码的直链（B 站只对部分清晰度提供）")
         suffix = "mp4"
         base = f"{safe_filename(title)}-{safe_bvid(bvid)}-direct"
@@ -409,19 +432,38 @@ class Downloads:
             "User-Agent": self.settings.user_agent,
         }
         expected = int(stream.get("size") or 0)
+        candidates = _stream_candidates(stream)
+        if not candidates:
+            raise RuntimeError("直链下载地址为空")
+        raw_url = candidates[candidate_index % len(candidates)]
+        last_progress_at = 0.0
+        last_progress_bytes = 0
+        progress_started = time.monotonic()
 
         async def grab() -> None:
             def progress(done: int) -> None:
+                nonlocal last_progress_at, last_progress_bytes
                 ctx.check()
-                if expected:
+                now = time.monotonic()
+                if expected and (now - last_progress_at >= 1.0 or done >= expected):
+                    elapsed = max(0.1, now - progress_started)
+                    speed = done / elapsed / 1048576
+                    last_progress_at = now
+                    last_progress_bytes = done
                     ctx.update(
                         stage="下载中",
                         progress=min(0.97, 0.06 + 0.9 * done / expected),
-                        message=f"{done // 1048576}MB / {expected // 1048576}MB",
+                        message=f"{done // 1048576}MB / {expected // 1048576}MB · {speed:.1f}MB/s",
                     )
+                elif not expected and (now - last_progress_at >= 1.0 or done - last_progress_bytes >= 8 * 1048576):
+                    elapsed = max(0.1, now - progress_started)
+                    speed = done / elapsed / 1048576
+                    last_progress_at = now
+                    last_progress_bytes = done
+                    ctx.update(stage="下载中", message=f"已接收 {done // 1048576}MB · {speed:.1f}MB/s")
 
             await _download_external_file(
-                stream["rawUrl"],
+                raw_url,
                 tmp,
                 headers=headers,
                 max_redirects=self.settings.media_proxy_max_redirects,
@@ -444,7 +486,14 @@ class Downloads:
         if not tmp.exists() or not self._valid_media_output(tmp, require_video=True, require_audio=True):
             tmp.unlink(missing_ok=True)
             raise RuntimeError("直链下载失败：文件没有可用的视频轨道")
-        shutil.move(str(tmp), str(out))
+        ctx.check()
+        try:
+            shutil.move(str(tmp), str(out))
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            if ctx.cancelled.is_set():
+                raise JobCancelled() from exc
+            raise RuntimeError(f"直链文件写入失败：{exc}") from exc
         ctx.update(stage="完成", progress=0.99)
         return {
             "path": str(out),
@@ -531,11 +580,13 @@ class Downloads:
             session = asyncio.run(
                 self._hls_capture(ctx, cast, bvid, cid, qn, uuid.uuid4().hex[:8], ep_id=ep_id, bangumi=bangumi)
             )
+        except JobCancelled:
+            raise
         except Exception as exc:
             if not bangumi or not ep_id:
                 raise RuntimeError(f"投屏封装失败：{exc}") from exc
             preview = asyncio.run(self._fetch_progressive(bvid, cid, qn, True, ep_id))
-            if not preview or not preview.get("rawUrl"):
+            if not preview or not _stream_candidates(preview):
                 raise RuntimeError(f"番剧投屏失败，且当前账号没有可用预览直链：{exc}") from exc
             result = self._run_mixed(ctx, payload, bvid, cid, qn, title, page, True, ep_id)
             result["preview"] = bool(preview.get("isPreview", True))
@@ -646,6 +697,12 @@ class Downloads:
                 proc.wait(timeout=5)
             except TimeoutExpired, OSError, ValueError, AttributeError:
                 pass
+            stderr_thread = session.get("stderrThread")
+            if stderr_thread is not None:
+                try:
+                    stderr_thread.join(timeout=0.5)
+                except AttributeError, RuntimeError:
+                    pass
             stderr = getattr(proc, "stderr", None)
             if stderr is not None:
                 try:
@@ -667,7 +724,7 @@ class Downloads:
     async def _hls_wait(self, ctx: JobContext, session: dict[str, Any]) -> None:
         proc = session.get("proc")
         duration = int(session.get("duration") or 0)
-        started = time.time()
+        started = time.monotonic()
         deadline = started + max(300.0, duration * 3 + 120)
         while True:
             code = proc.poll() if proc is not None else 0
@@ -675,16 +732,16 @@ class Downloads:
                 break
             if ctx.cancelled.is_set():
                 self._kill_proc(proc)
-                raise RuntimeError("已取消")
-            if time.time() > deadline:
+                raise JobCancelled()
+            if time.monotonic() > deadline:
                 self._kill_proc(proc)
                 raise RuntimeError("投屏封装超时，请重试")
-            elapsed = time.time() - started
+            elapsed = time.monotonic() - started
             pct = min(0.62, 0.06 + 0.56 * elapsed / duration) if duration > 0 else 0.06
             ctx.update(stage="封装 HLS", progress=pct, message=f"正在直封音画一体流 {int(pct * 100)}%")
             await asyncio.sleep(1.0)
         if code != 0:
-            raise RuntimeError("投屏封装失败：" + self._proc_tail(proc))
+            raise RuntimeError("投屏封装失败：" + self._proc_tail(session))
 
     def _kill_proc(self, proc: Any) -> None:
         if proc is None:
@@ -696,7 +753,27 @@ class Downloads:
             pass
 
     def _proc_tail(self, proc: Any) -> str:
-        stderr = getattr(proc, "stderr", None)
+        session = proc if isinstance(proc, dict) else None
+        tail = session.get("stderrTail") if session else getattr(proc, "stderrTail", None)
+        if tail is not None:
+            thread = session.get("stderrThread") if session else getattr(proc, "stderrThread", None)
+            if thread is not None:
+                try:
+                    thread.join(timeout=0.25)
+                except AttributeError, RuntimeError:
+                    pass
+            lock = session.get("stderrLock") if session else getattr(proc, "stderrLock", None)
+            try:
+                if lock is None:
+                    raw = bytes(tail)
+                else:
+                    with lock:
+                        raw = bytes(tail)
+                return raw.decode("utf-8", "replace")[-400:]
+            except TypeError, ValueError:
+                pass
+        target = session.get("proc") if session else proc
+        stderr = getattr(target, "stderr", None)
         if stderr is None:
             return ""
         try:
@@ -773,12 +850,27 @@ class Downloads:
                         )
                 if ctx.cancelled.is_set():
                     proc.kill()
-                    break
+                    raise JobCancelled()
+        except JobCancelled:
+            tmp.unlink(missing_ok=True)
+            raise
         finally:
-            proc.wait()
+            try:
+                proc.wait(timeout=10)
+            except TypeError:
+                proc.wait()
+            except TimeoutExpired:
+                try:
+                    proc.kill()
+                except AttributeError, OSError, ValueError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except AttributeError, OSError, TimeoutExpired, ValueError:
+                    pass
         if ctx.cancelled.is_set():
             tmp.unlink(missing_ok=True)
-            raise RuntimeError("已取消")
+            raise JobCancelled()
         if (
             proc.returncode != 0
             or not tmp.exists()
@@ -786,7 +878,18 @@ class Downloads:
         ):
             tmp.unlink(missing_ok=True)
             raise RuntimeError("m3u8 转存失败：输出文件缺少可用的视频或音频轨道：" + " | ".join(tail[-6:]))
-        shutil.move(str(tmp), str(out))
+        moved = False
+        try:
+            ctx.check()
+            shutil.move(str(tmp), str(out))
+            moved = True
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"m3u8 转存文件写入失败：{exc}") from exc
+        finally:
+            if not moved:
+                tmp.unlink(missing_ok=True)
         return out.stat().st_size
 
     def _ffmpeg_download_with_retries(
@@ -813,6 +916,7 @@ class Downloads:
         if page > 1:
             base += f"-P{page}"
         last_error = ""
+        last_progress = 0.08
         for attempt in range(3):
             ctx.check()
             if attempt:
@@ -831,12 +935,16 @@ class Downloads:
             if mode == "audio" and audio:
                 chosen = audio
             merge_audio = bool(audio) and mode in ("video", "merged")
-            if mode == "merged" and not audio:
+            if mode == "merged" and play.get("dash") and not audio:
                 last_error = "没有可用的音频流"
                 continue
-            if not chosen.get("rawUrl"):
-                last_error = "播放地址为空"
+            video_candidates = _stream_candidates(chosen)
+            audio_candidates = _stream_candidates(audio) if merge_audio else []
+            if not video_candidates or (merge_audio and not audio_candidates):
+                last_error = "视频或音频 CDN 地址为空"
                 continue
+            video_url = video_candidates[attempt % len(video_candidates)]
+            audio_url = audio_candidates[attempt % len(audio_candidates)] if audio_candidates else ""
             filename = f"{base}-{chosen['id']}.{suffix}"
             out = self._target_path(filename)
             require_video = mode != "audio"
@@ -864,13 +972,17 @@ class Downloads:
                 "pipe:1",
                 "-nostats",
             ]
-            cmd += _ffmpeg_input_args(chosen["rawUrl"], headers)
+            cmd += _ffmpeg_input_args(video_url, headers)
             if merge_audio:
-                cmd += _ffmpeg_input_args(audio["rawUrl"], headers)
+                cmd += _ffmpeg_input_args(audio_url, headers)
             cmd += _stream_output_args(mode, merge_audio)
             cmd += ["-f", "mp4" if suffix == "mp4" else "ipod", str(tmp)]
-            duration = max(1, int(play.get("duration") or 0))
-            ctx.update(stage="下载中", progress=0.08, message="正在拉取 B 站 CDN 流")
+            duration = max(1.0, float(chosen.get("duration") or play.get("duration") or 0))
+            ctx.update(
+                stage="下载中",
+                progress=last_progress,
+                message=f"第 {attempt + 1}/3 次 · 正在拉取 B 站 CDN 流",
+            )
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             except JobCancelled:
@@ -897,11 +1009,14 @@ class Downloads:
                             micros = int(line.split("=", 1)[1])
                         except ValueError:
                             continue
-                        pct = min(0.97, 0.08 + 0.89 * (micros / 1_000_000 / duration))
+                        pct = max(last_progress, min(0.97, 0.08 + 0.89 * (micros / 1_000_000 / duration)))
+                        last_progress = pct
                         if time.time() - last_update > 1.0:
                             last_update = time.time()
                             ctx.update(
-                                stage="下载中", progress=pct, message=f"已下载 {micros // 1_000_000}s / {duration}s"
+                                stage="下载中",
+                                progress=pct,
+                                message=f"已下载 {micros // 1_000_000}s / {round(duration)}s",
                             )
                     if ctx.cancelled.is_set():
                         proc.kill()
@@ -998,12 +1113,15 @@ class Downloads:
             base += f"-P{page}"
 
         if mode == "subtitle":
+            ctx.check()
             ctx.update(stage="获取字幕列表", progress=0.15)
             aid = int(payload.get("aid") or 0)
             if aid <= 0:
                 detail = asyncio.run(self._fetch_detail(bvid))
+                ctx.check()
                 aid = int(detail.get("aid") or 0)
             items = asyncio.run(self._fetch_subtitles(bvid, cid, aid))
+            ctx.check()
             if not items:
                 raise RuntimeError("该视频没有可下载的字幕（AI 字幕需要登录 B 站账号获取）；可以改用 AI 转写生成字幕")
             wanted = payload.get("lang") or ""
@@ -1018,12 +1136,16 @@ class Downloads:
             cached = Path(self.settings.subtitle_dir) / video_service.subtitle_filename(bvid, lang)
             if not cached.exists():
                 raise RuntimeError(f"字幕「{picked.get('label') or lang}」还没缓存，请先在播放页打开一次字幕")
+            ctx.check()
             segments = asr_formats.parse_srt(cached.read_text(encoding="utf-8"))
+            ctx.check()
             body = _FORMATTERS.get(fmt, asr_formats.to_srt)(segments)
             filename = f"{base}-{lang}.{fmt if fmt in _FORMATTERS else 'srt'}"
         else:
+            ctx.check()
             ctx.update(stage="拉取弹幕", progress=0.15)
             items = asyncio.run(self._fetch_danmaku(cid))
+            ctx.check()
             if not items:
                 raise RuntimeError("该视频没有弹幕")
             segments = [
@@ -1037,7 +1159,17 @@ class Downloads:
             filename = f"{base}-danmaku.{fmt if fmt in _FORMATTERS else 'ass'}"
 
         out = self._target_path(filename)
-        out.write_text(body, encoding="utf-8")
+        tmp = Path(self.settings.tmp_dir) / f"dl-{uuid.uuid4().hex[:8]}.{out.suffix.lstrip('.') or 'txt'}"
+        try:
+            tmp.write_text(body, encoding="utf-8")
+            ctx.check()
+            shutil.move(str(tmp), str(out))
+        except JobCancelled:
+            tmp.unlink(missing_ok=True)
+            raise
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         ctx.update(stage="完成", progress=0.99)
         return {
             "path": str(out),

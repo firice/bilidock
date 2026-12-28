@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -32,10 +33,38 @@ TRY_LOOK_PARAMS = {"fnval": 16, "fourk": 1, "qn": 127, "try_look": 1, "mobi_app"
 
 SESSION_TTL = 45 * 60
 MAX_SESSIONS = 2
+STDERR_TAIL_BYTES = 16 * 1024
+STDERR_READ_BYTES = 4096
+STDERR_ERROR_CHARS = 2000
 
 
 class CastError(RuntimeError):
     pass
+
+
+def _direct_urls(item: dict[str, Any]) -> list[str]:
+    primary = item.get("rawUrl") or item.get("url") or ""
+    backups = item.get("rawBackupUrls") or item.get("backupUrls") or item.get("backups") or item.get("backup_url") or []
+    return list(dict.fromkeys(str(url).strip() for url in [primary, *backups] if str(url or "").strip()))
+
+
+def _drain_stderr(stream: Any, tail: bytearray, lock: Any) -> None:
+    """Drain a child stderr pipe while retaining only its latest bytes."""
+    try:
+        while True:
+            try:
+                chunk = stream.read(STDERR_READ_BYTES)
+            except TypeError:
+                chunk = stream.read()
+            if not chunk:
+                return
+            chunk = chunk.encode("utf-8", "replace") if isinstance(chunk, str) else bytes(chunk)
+            with lock:
+                tail.extend(chunk)
+                if len(tail) > STDERR_TAIL_BYTES:
+                    del tail[:-STDERR_TAIL_BYTES]
+    except Exception:
+        return
 
 
 def session_key(bvid: str, cid: int, qn: int) -> str:
@@ -105,6 +134,8 @@ def build_qualities(dash: dict[str, Any], support_formats: list[dict[str, Any]] 
 
 
 def choose_quality(qualities: list[dict[str, Any]], qn: int) -> dict[str, Any]:
+    if not qualities:
+        raise CastError("没有可用的视频流")
     chosen = next((q for q in qualities if q["qn"] == qn), None)
     return chosen or next((q for q in qualities if q["qn"] <= qn), qualities[-1])
 
@@ -178,7 +209,7 @@ class CastService:
             return pgc
         if not ugc_video:
             durl = data.get("durl") or []
-            if durl and (durl[0] or {}).get("url"):
+            if any(_direct_urls(item) for item in durl if isinstance(item, dict)):
                 return {"durl": durl, "isPreview": bool(data.get("isPreview")), "preview": True}
             raise CastError("这个视频没有可投屏的音视频流")
         return data
@@ -186,8 +217,9 @@ class CastService:
     async def options(self, bvid: str, cid: int, ep_id: int = 0, bangumi: bool = False) -> dict[str, Any]:
         data = await self._playurl(bvid, cid, ep_id=ep_id, bangumi=bangumi)
         if data.get("durl"):
-            item = data["durl"][0] or {}
-            raw = str(item.get("rawUrl") or item.get("url") or "")
+            item = next((item for item in data["durl"] if isinstance(item, dict) and _direct_urls(item)), {})
+            urls = _direct_urls(item)
+            raw = urls[0] if urls else ""
             quality = int(item.get("quality") or 0)
             return {
                 "qualities": [
@@ -285,8 +317,49 @@ class CastService:
         session["usedAt"] = time.time()
         return session
 
+    def _stderr_text(self, session: dict[str, Any]) -> str:
+        thread = session.get("stderrThread")
+        if thread and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=0.25)
+            except RuntimeError:
+                pass
+        tail = session.get("stderrTail")
+        if tail is not None:
+            lock = session.get("stderrLock")
+            try:
+                if lock is None:
+                    raw = bytes(tail)
+                else:
+                    with lock:
+                        raw = bytes(tail)
+            except TypeError, ValueError:
+                raw = b""
+        else:
+            stderr = getattr(session.get("proc"), "stderr", None)
+            try:
+                raw = stderr.read() if stderr is not None else b""
+            except OSError, TypeError, ValueError:
+                raw = b""
+        text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", "replace") if raw else ""
+        return text.strip()[-STDERR_ERROR_CHARS:]
+
+    def _drop_session(self, key: str, session: dict[str, Any]) -> bool:
+        if self._sessions.get(key) is not session:
+            return False
+        self._sessions.pop(key, None)
+        self._stop(session)
+        return True
+
     async def _spawn(
-        self, bvid: str, cid: int, qn: int, key: str, ep_id: int = 0, bangumi: bool = False
+        self,
+        bvid: str,
+        cid: int,
+        qn: int,
+        key: str,
+        ep_id: int = 0,
+        bangumi: bool = False,
+        video_candidate_index: int = 0,
     ) -> dict[str, Any]:
         try:
             data = await self._playurl(bvid, cid, ep_id=ep_id, bangumi=bangumi)
@@ -303,71 +376,107 @@ class CastService:
             if not audios:
                 raise CastError("没有可用的音轨")
             audio = max(audios, key=lambda a: int(a.get("bandwidth") or a.get("id") or 0))
-            video_url = str(chosen.get("rawUrl") or chosen.get("url") or "")
+            video_candidates = _direct_urls(chosen)
+            if not video_candidates:
+                raise CastError("直链播放地址无效")
+            video_url = video_candidates[video_candidate_index % len(video_candidates)]
             audio_url = str(audio.get("rawUrl") or audio.get("baseUrl") or audio.get("url") or "")
             duration = int(data.get("duration") or 0)
+            single_input = False
         else:
-            qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
-            chosen = choose_quality(qualities, qn)
-            audios = (data.get("dash") or {}).get("audio") or []
-            if not audios:
-                raise CastError("没有可用的音轨")
-            audio = max(audios, key=lambda a: int(a.get("id") or 0))
-            dash = data.get("dash") or {}
-            duration = int(dash.get("duration") or 0) or int(data.get("timelength") or 0) // 1000
-            video_url = chosen["url"]
-            audio_url = str(audio.get("baseUrl") or audio.get("base_url") or "")
+            durl = [dict(item) for item in data.get("durl") or [] if isinstance(item, dict)]
+            if not durl and data.get("dash"):
+                qualities = build_qualities(data.get("dash") or {}, data.get("support_formats") or [])
+                chosen = choose_quality(qualities, qn)
+                audios = (data.get("dash") or {}).get("audio") or []
+                if not audios:
+                    raise CastError("没有可用的音轨")
+                audio = max(audios, key=lambda a: int(a.get("id") or 0))
+                dash = data.get("dash") or {}
+                duration = int(dash.get("duration") or 0) or int(data.get("timelength") or 0) // 1000
+                video_candidates = _direct_urls(chosen) or [str(chosen["url"])]
+                video_url = video_candidates[video_candidate_index % len(video_candidates)]
+                audio_url = str(audio.get("baseUrl") or audio.get("base_url") or "")
+                single_input = False
+            else:
+                direct: list[dict[str, Any]] = []
+                for item in durl:
+                    direct_urls = _direct_urls(item)
+                    if not direct_urls:
+                        continue
+                    video_url = direct_urls[0]
+                    try:
+                        direct_qn = int(item.get("quality") or item.get("id") or qn or 0)
+                    except TypeError, ValueError:
+                        direct_qn = qn
+                    direct_qn = direct_qn or qn
+                direct.append(
+                    {
+                        "qn": direct_qn,
+                        "label": QUALITY_LABELS.get(direct_qn) or (f"{direct_qn}P" if direct_qn else "直链"),
+                        "codec": str(item.get("codecs") or ""),
+                        "url": video_url,
+                        "rawUrl": video_url,
+                        "length": int(item.get("length") or 0),
+                        "candidates": direct_urls,
+                    }
+                )
+                if not direct:
+                    raise CastError("没有可用的直链视频流")
+                qualities = sorted(direct, key=lambda item: int(item.get("qn") or 0), reverse=True)
+                chosen = choose_quality(qualities, qn)
+                video_candidates = list(chosen.get("candidates") or _direct_urls(chosen))
+                if not video_candidates:
+                    raise CastError("直链播放地址无效")
+                video_url = video_candidates[video_candidate_index % len(video_candidates)]
+                audio_url = ""
+                try:
+                    direct_length = int(chosen.get("length") or 0) // 1000
+                except TypeError, ValueError:
+                    direct_length = 0
+                try:
+                    duration = int(data.get("duration") or 0)
+                except TypeError, ValueError:
+                    duration = 0
+                duration = direct_length or duration
+                single_input = True
         workdir = self._root / key
         if workdir.exists():
             shutil.rmtree(workdir, ignore_errors=True)
         workdir.mkdir(parents=True, exist_ok=True)
         headers = f"Referer: https://www.bilibili.com/\r\nUser-Agent: {self.settings.user_agent}\r\nOrigin: https://www.bilibili.com\r\n"
         out = workdir / "index.m3u8"
-        cmd = [
-            self.settings.ffmpeg_bin,
-            "-y",
-            "-loglevel",
-            "error",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_on_network_error",
-            "1",
-            "-reconnect_on_http_error",
-            "408,429,500,502,503,504",
-            "-reconnect_delay_max",
-            "5",
-            "-rw_timeout",
-            "30000000",
-            "-seekable",
-            "0",
-            "-headers",
-            headers,
-            "-i",
-            video_url,
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_on_network_error",
-            "1",
-            "-reconnect_on_http_error",
-            "408,429,500,502,503,504",
-            "-reconnect_delay_max",
-            "5",
-            "-rw_timeout",
-            "30000000",
-            "-seekable",
-            "0",
-            "-headers",
-            headers,
-            "-i",
-            audio_url,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
+
+        def input_args(url: str) -> list[str]:
+            return [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_on_http_error",
+                "408,429,500,502,503,504",
+                "-reconnect_delay_max",
+                "5",
+                "-rw_timeout",
+                "30000000",
+                "-seekable",
+                "0",
+                "-headers",
+                headers,
+                "-i",
+                url,
+            ]
+
+        cmd = [self.settings.ffmpeg_bin, "-y", "-loglevel", "error"]
+        cmd += input_args(video_url)
+        if single_input:
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+        else:
+            cmd += input_args(audio_url)
+            cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+        cmd += [
             "-c",
             "copy",
             "-f",
@@ -387,6 +496,18 @@ class CastService:
         except OSError as exc:
             shutil.rmtree(workdir, ignore_errors=True)
             raise CastError(f"无法启动 ffmpeg（{self.settings.ffmpeg_bin}）：{exc}") from exc
+        stderr_tail = bytearray()
+        stderr_lock = threading.Lock()
+        stderr_stream = getattr(proc, "stderr", None)
+        stderr_thread = None
+        if stderr_stream is not None:
+            stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                args=(stderr_stream, stderr_tail, stderr_lock),
+                name=f"cast-stderr-{key}",
+                daemon=True,
+            )
+            stderr_thread.start()
         return {
             "key": key,
             "dir": workdir,
@@ -395,26 +516,50 @@ class CastService:
             "label": chosen["label"],
             "codec": chosen["codec"],
             "duration": duration,
+            "videoCandidates": video_candidates,
+            "videoCandidateIndex": video_candidate_index % len(video_candidates),
+            "epId": ep_id,
+            "bangumi": bangumi,
             "createdAt": time.time(),
             "usedAt": time.time(),
+            "stderrTail": stderr_tail,
+            "stderrLock": stderr_lock,
+            "stderrThread": stderr_thread,
         }
 
     def _stop(self, session: dict[str, Any]) -> None:
         proc = session.get("proc")
-        if proc and proc.poll() is None:
+        running = False
+        if proc:
             try:
-                proc.kill()
-            except OSError:
-                pass
+                running = proc.poll() is None
+            except AttributeError, OSError, ValueError:
+                running = True
+            if running:
+                try:
+                    proc.kill()
+                except AttributeError, OSError, ValueError:
+                    pass
             try:
                 proc.wait(timeout=5)
-            except subprocess.TimeoutExpired, OSError, ValueError:
+            except AttributeError, subprocess.TimeoutExpired, OSError, ValueError:
+                pass
+        stderr_thread = session.get("stderrThread")
+        if stderr_thread and stderr_thread is not threading.current_thread():
+            try:
+                stderr_thread.join(timeout=0.25)
+            except RuntimeError:
                 pass
         stderr = getattr(proc, "stderr", None) if proc else None
         if stderr is not None:
             try:
                 stderr.close()
-            except OSError, ValueError:
+            except AttributeError, OSError, ValueError:
+                pass
+        if stderr_thread and stderr_thread is not threading.current_thread():
+            try:
+                stderr_thread.join(timeout=0.25)
+            except RuntimeError:
                 pass
         workdir = session.get("dir")
         if workdir:
@@ -431,21 +576,45 @@ class CastService:
         if not session:
             raise CastError("投屏会话已结束，请重新点击投屏")
         playlist = session["dir"] / "index.m3u8"
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if playlist.exists() and (session["dir"] / "seg00000.ts").exists():
-                return playlist
-            if session["proc"].poll() is not None:
-                if not playlist.exists():
-                    stderr = b""
-                    try:
-                        stderr = session["proc"].stderr.read() if session["proc"].stderr else b""
-                    except OSError, ValueError:
-                        stderr = b""
-                    raise CastError("封装失败：" + (stderr.decode("utf-8", "replace")[:200] or "ffmpeg 退出"))
-                raise CastError("封装失败：没有生成第一个分片")
-            await asyncio.sleep(0.2)
-        raise CastError("封装超时，请稍后重试")
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                if playlist.exists() and (session["dir"] / "seg00000.ts").exists():
+                    return playlist
+                if session["proc"].poll() is not None:
+                    stderr = self._stderr_text(session)
+                    candidates = session.get("videoCandidates") or []
+                    next_index = int(session.get("videoCandidateIndex") or 0) + 1
+                    if next_index < len(candidates) and self._sessions.get(key) is session:
+                        bvid, cid, qn = parse_key(key)
+                        self._drop_session(key, session)
+                        try:
+                            session = await self._spawn(
+                                bvid,
+                                cid,
+                                qn,
+                                key,
+                                ep_id=int(session.get("epId") or 0),
+                                bangumi=bool(session.get("bangumi")),
+                                video_candidate_index=next_index,
+                            )
+                            self._sessions[key] = session
+                            playlist = session["dir"] / "index.m3u8"
+                            continue
+                        except Exception as exc:
+                            self._drop_session(key, session)
+                            raise CastError("封装失败：" + (stderr or str(exc) or "备用 CDN 也失败")) from exc
+                    if not playlist.exists():
+                        raise CastError("封装失败：" + (stderr or "ffmpeg 退出"))
+                    raise CastError("封装失败：" + (stderr or "没有生成第一个分片"))
+                await asyncio.sleep(0.2)
+            raise CastError("封装超时，请稍后重试")
+        except asyncio.CancelledError:
+            self._drop_session(key, session)
+            raise
+        except CastError:
+            self._drop_session(key, session)
+            raise
 
     def close_all(self) -> None:
         for key in list(self._sessions):
