@@ -24,7 +24,7 @@ def _content_range_bounds(value: str | None) -> tuple[int, int | None] | None:
     match = _CONTENT_RANGE_RE.fullmatch(str(value or "").strip())
     if not match:
         return None
-    end = None if match.group(3) == "*" else int(match.group(3)) - 1
+    end = int(match.group(2))
     return int(match.group(1)), end
 
 

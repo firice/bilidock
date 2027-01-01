@@ -50,7 +50,7 @@ async def test_media_proxy_resumes_a_truncated_upstream(api, app, monkeypatch):
             payload[start : min(end + 1, start + 4)],
             start,
             end,
-            len(payload),
+            100,
             truncate=start == 0,
         )
 
