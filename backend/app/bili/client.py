@@ -741,7 +741,7 @@ class BiliClient:
         url: str,
         range_header: str | None = None,
         *,
-        allowed_hosts: tuple[str, ...] = ALLOWED_MEDIA_HOSTS,
+        allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
     ) -> _OwnedResponse:
         """Open one media hop using the DNS result used for the connection."""
         parts, ip = await resolve_public_host(url, allowed_hosts=allowed_hosts)

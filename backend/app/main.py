@@ -136,6 +136,31 @@ def create_app() -> FastAPI:
             },
         }
         error_ref = {"$ref": "#/components/schemas/ErrorEnvelope"}
+        error_responses = {
+            400: "请求或上游参数错误",
+            401: "需要应用登录",
+            403: "签名、CSRF 或权限错误",
+            404: "资源不存在",
+            409: "资源或任务尚未就绪",
+            413: "上传内容过大",
+            422: "请求参数不正确",
+            502: "上游服务失败",
+        }
+
+        def error_response(description: str) -> dict:
+            return {
+                "description": description,
+                "content": {"application/json": {"schema": error_ref}},
+            }
+
+        for path_item in schema.get("paths", {}).values():
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                responses = operation.setdefault("responses", {})
+                for status_code, description in error_responses.items():
+                    responses.setdefault(str(status_code), error_response(description))
+
         for path_item in schema.get("paths", {}).values():
             for operation in path_item.values():
                 if not isinstance(operation, dict):

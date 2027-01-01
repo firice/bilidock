@@ -62,7 +62,7 @@ class SherpaTranscriber(BaseTranscriber):
                 "未安装 sherpa-onnx（Docker 镜像已内置；裸机请 pip install sherpa-onnx，需 Python 3.15+）",
             )
         if self._model_path(self.model_name) is None:
-            return False, f"模型未下载：{self.model_name}（设置页点下载或调用 /api/asr/models/download）"
+            return False, f"模型未下载：{self.model_name}（设置页点下载或调用 /api/asr/local-models/download）"
         if not _has_ffmpeg(self.settings):
             return False, f"找不到 ffmpeg（{self.settings.ffmpeg_bin}），无法解码音频"
         return True, ""
@@ -79,7 +79,7 @@ class SherpaTranscriber(BaseTranscriber):
         model_id = self._model_for(options)
         model_path = self._model_path(model_id)
         if model_path is None:
-            raise TranscribeError(f"模型未下载：{model_id}（设置页点下载或调用 /api/asr/models/download）")
+            raise TranscribeError(f"模型未下载：{model_id}（设置页点下载或调用 /api/asr/local-models/download）")
         if not _has_ffmpeg(self.settings):
             raise TranscribeError(f"找不到 ffmpeg（{self.settings.ffmpeg_bin}），请安装 ffmpeg 后重试")
 

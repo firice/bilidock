@@ -7,21 +7,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from .url_security import UnsafeUrl, split_safe_url
 
-ALLOWED_MEDIA_HOSTS = (
-    "bilivideo.com",
-    "bilivideo.cn",
-    "akamaized.net",
-    "mountaintoys.cn",
-    "hdslb.com",
-    "biliimg.com",
-    "bilibiliimg.com",
-    "bilibili.com",
-    "biliapi.net",
-    "szbdyd.com",
-)
-# Signed Bilibili playback streams can redirect through its China Mobile CDN
-# partner. This list is used only by the dedicated signed Bilibili media route.
-BILIBILI_MEDIA_HOSTS = (*ALLOWED_MEDIA_HOSTS, "yirujs.com")
+# Media URLs are validated by scheme, credentials, DNS rebinding and public IP checks.
+# CDN hostnames are intentionally unrestricted because Bilibili rotates partners.
+ALLOWED_MEDIA_HOSTS = None
+BILIBILI_MEDIA_HOSTS = ALLOWED_MEDIA_HOSTS
 BILIBILI_AUDIO_HOSTS = BILIBILI_MEDIA_HOSTS
 
 

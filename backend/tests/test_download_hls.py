@@ -275,7 +275,7 @@ async def test_external_download_validates_redirects_closes_responses_and_strips
     assert size == 6
     assert target.read_bytes() == b"video!"
     assert [url for url, _ in validated] == list(responses)
-    assert all(hosts for _, hosts in validated)
+    assert all(hosts is None for _, hosts in validated)
     assert [ip for _, ip, _ in pinned] == ["93.184.216.34"] * len(responses)
     assert closed == list(responses)
     for request in requests:

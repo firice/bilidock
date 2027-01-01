@@ -16,6 +16,16 @@ router = APIRouter(tags=["media"])
 
 _M3U8_URI_RE = re.compile(r'URI="([^"]+)"')
 _M3U8_ATTR_RE = re.compile(r"(#EXT-X-(?:MAP|KEY|MEDIA|PART|PRELOAD-HINT)[^\n]*)")
+_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
+_MEDIA_STREAM_RETRIES = 128
+
+
+def _content_range_bounds(value: str | None) -> tuple[int, int | None] | None:
+    match = _CONTENT_RANGE_RE.fullmatch(str(value or "").strip())
+    if not match:
+        return None
+    end = None if match.group(3) == "*" else int(match.group(3)) - 1
+    return int(match.group(1)), end
 
 
 def _client(request: Request) -> BiliClient:
@@ -32,7 +42,7 @@ async def _open_media(
     *,
     range_header: str | None = None,
     max_redirects: int | None = None,
-    allowed_hosts: tuple[str, ...] = ALLOWED_MEDIA_HOSTS,
+    allowed_hosts: tuple[str, ...] | None = ALLOWED_MEDIA_HOSTS,
 ) -> httpx.Response:
     """Fetch media with each redirect independently resolved and IP-pinned."""
 
@@ -60,7 +70,7 @@ async def _open_media(
         current = urljoin(current, location)
 
 
-def _validate(url: str, sig: str, secret: str, allowed_hosts: tuple[str, ...]) -> None:
+def _validate(url: str, sig: str, secret: str, allowed_hosts: tuple[str, ...] | None) -> None:
     if not verify(secret, url, sig):
         raise HTTPException(status_code=403, detail={"code": "bad_signature", "message": "媒体链接签名无效"})
     from .url_security import split_safe_url
@@ -127,6 +137,14 @@ async def _media_proxy(
             status_code=502, detail={"code": "upstream", "message": f"上游媒体请求失败: {exc}"}
         ) from exc
     content_type = str(headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    bounds = _content_range_bounds(headers.get("content-range"))
+    stream_start = bounds[0] if bounds else 0
+    stream_end = bounds[1] if bounds else None
+    if stream_end is None and headers.get("content-length"):
+        try:
+            stream_end = stream_start + int(headers["content-length"]) - 1
+        except ValueError:
+            stream_end = None
     if (
         normalize_bilibili_mime
         and content_type in {"application/json", "text/json"}
@@ -136,11 +154,44 @@ async def _media_proxy(
         headers["content-type"] = "video/mp4"
 
     async def stream():
+        nonlocal upstream
+        current_iterator = raw_iterator
+        offset = stream_start
+        retries = 0
         try:
             if first_chunk:
                 yield first_chunk
-            async for chunk in raw_iterator:
-                yield chunk
+                offset += len(first_chunk)
+            while True:
+                try:
+                    async for chunk in current_iterator:
+                        offset += len(chunk)
+                        yield chunk
+                except httpx.HTTPError:
+                    if stream_end is None or offset > stream_end or retries >= _MEDIA_STREAM_RETRIES:
+                        raise
+                if stream_end is None or offset > stream_end:
+                    return
+                if retries >= _MEDIA_STREAM_RETRIES:
+                    raise RuntimeError("上游媒体响应在续传重试后仍不完整")
+                retries += 1
+                await upstream.aclose()
+                resume_range = f"bytes={offset}-{stream_end}"
+                upstream = await _open_media(
+                    client,
+                    url,
+                    range_header=resume_range,
+                    max_redirects=settings.media_proxy_max_redirects,
+                    allowed_hosts=allowed_hosts,
+                )
+                if upstream.status_code not in (200, 206):
+                    await upstream.aclose()
+                    raise RuntimeError(f"上游媒体续传返回 {upstream.status_code}")
+                resumed = _content_range_bounds(upstream.headers.get("content-range"))
+                if upstream.status_code != 206 or not resumed or resumed[0] != offset:
+                    await upstream.aclose()
+                    raise RuntimeError("上游媒体续传偏移不一致")
+                current_iterator = upstream.aiter_raw(65536)
         finally:
             await upstream.aclose()
 

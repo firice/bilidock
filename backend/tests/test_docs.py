@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -71,6 +73,20 @@ def test_openapi_json_declares_utf8_charset(client: TestClient):
     spec = response.json()
     assert spec["openapi"].startswith("3.0.")
     assert "/api/search" in spec["paths"]
+
+
+def test_api_reference_lists_every_openapi_path(client: TestClient):
+    doc_path = Path(__file__).resolve().parents[2] / "docs" / "api.md"
+    lines = doc_path.read_text(encoding="utf-8").splitlines()
+    index_start = lines.index("## 完整路由索引")
+    route_lines = lines[index_start:]
+    missing = []
+    for path, item in client.app.openapi()["paths"].items():
+        line = next((line for line in route_lines if line.lstrip().startswith("- `") and f"{path}`" in line), "")
+        for method in item:
+            if isinstance(item[method], dict) and method.upper() not in line:
+                missing.append(f"{method.upper()} {path}")
+    assert not missing, f"API 文档缺少 OpenAPI method/path: {missing}"
 
 
 def test_agent_manifest_is_utf8_json(client: TestClient):

@@ -219,7 +219,7 @@ def test_url_asr_keeps_allowed_initial_host_and_allows_https_cdn_redirects(monke
         )
         done = _wait(store, job["id"])
         assert done["status"] == "done", done
-        assert extract_kwargs["allowed_hosts"] != BILIBILI_AUDIO_HOSTS
+        assert extract_kwargs["allowed_hosts"] is None
         assert extract_kwargs["allow_unlisted_https_redirects"] is True
     finally:
         jobs.shutdown()

@@ -232,28 +232,29 @@ class TestMediaToken:
 
         assert normalise_image_url(raw, SECRET) == signed
         assert normalise_image_url(legacy, SECRET) == signed
-        assert normalise_image_url("https://evil.example/a.jpg", SECRET) == ""
+        assert normalise_image_url("http://127.0.0.1/a.jpg", SECRET) == ""
 
     @pytest.mark.parametrize(
         "url,allowed",
         [
             ("https://cn-xxx.bilivideo.com/a.m4s", True),
             ("https://upos-sz-mirrorcos.bilivideo.com/a.m4s", True),
+            ("https://upos-lcdn-cqgl01.solseed.cn/a.m4s", True),
             ("https://i0.hdslb.com/a.jpg", True),
             ("https://api.bilibili.com/x", True),
-            ("https://evil.com/a.mp4", False),
-            ("https://edge-17.cdn.example/a.m4a", False),
+            ("https://evil.com/a.mp4", True),
+            ("https://edge-17.cdn.example/a.m4a", True),
             ("http://127.0.0.1/a.mp4", False),
             ("file:///etc/passwd", False),
-            ("https://bilivideo.com.evil.com/a", False),
+            ("https://bilivideo.com.evil.com/a", True),
             ("", False),
         ],
     )
     def test_host_allowlist(self, url, allowed):
         assert is_allowed(url) is allowed
 
-    def test_allowlist_covers_cdn_suffixes(self):
-        assert "hdslb.com" in ALLOWED_MEDIA_HOSTS
+    def test_public_cdn_hosts_are_not_fixed_to_a_allowlist(self):
+        assert ALLOWED_MEDIA_HOSTS is None
         for raw in (
             "https://i0.hdslb.com/bfs/archive/a.jpg",
             "https://archive.biliimg.com/bfs/archive/b.jpg",
@@ -263,7 +264,7 @@ class TestMediaToken:
             assert path.startswith("/img?u=")
             assert is_allowed(decode(path.split("u=", 1)[1].split("&", 1)[0]))
         assert is_allowed("https://sub.i0.hdslb.com/a.jpg")
-        assert not is_allowed("https://hdslb.com.evil.com/a.jpg")
+        assert is_allowed("https://hdslb.com.evil.com/a.jpg")
         assert not is_allowed("ftp://i0.hdslb.com/a.jpg")
 
 

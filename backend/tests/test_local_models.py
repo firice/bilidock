@@ -330,7 +330,7 @@ def test_sherpa_reports_missing_model_then_becomes_available(tmp_path: Path, mon
     available, message = transcriber.is_available()
     assert available is False
     assert message.startswith("模型未下载：paraformer")
-    assert "/api/asr/models/download" in message
+    assert "/api/asr/local-models/download" in message
 
     model_dir = tmp_path / "models" / "asr" / "paraformer" / "sherpa-onnx-paraformer-zh-2023-09-14"
     model_dir.mkdir(parents=True)

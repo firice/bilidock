@@ -70,7 +70,9 @@ let fallbackAttemptGeneration = -1
 let hlsStallTimer = null
 let hlsStallActive = false
 let lastHlsProgress = 0
+let dashStartupTimer = null
 const HLS_STALL_TIMEOUT_MS = 13000
+const DASH_STARTUP_TIMEOUT_MS = 8000
 const COMPAT_WAIT_TIMEOUT_MS = 15 * 60 * 1000
 const DASH_MAX_CANDIDATES = 3
 let dashCandidateState = null
@@ -164,7 +166,8 @@ async function applySource({ resume = true } = {}) {
       mount(url, 'audio')
       scheduleAudioRefresh()
     } else if (isDash.value) {
-      mount(mpdUrl(), 'mpd')
+      if (shouldUseDashCompat()) await fallbackCompat('当前 Safari 不支持稳定的 DASH 播放')
+      else mount(mpdUrl(), 'mpd')
     } else {
       const durl = (play.value.durl || [])[0]
       if (!durl) throw new Error('没有可用的播放地址')
@@ -302,10 +305,15 @@ function mount(url, type, explicitMode = '') {
   if (danmakuItems.length) pushDanmaku(danmakuItems)
   if (subtitleKey.value) applySubtitle(subtitleKey.value)
   lastHlsProgress = Number(art.currentTime) || 0
+  if (!type && art.video) {
+    try { art.video.load() } catch {}
+  }
+  if (type === 'mpd') armDashStartupWatchdog()
 }
 
 function destroyArt() {
   clearHlsStallWatchdog()
+  clearDashStartupWatchdog()
   hlsStallActive = false
   if (audioRefreshTimer) { clearTimeout(audioRefreshTimer); audioRefreshTimer = null }
   if (!art) return
@@ -333,6 +341,12 @@ function currentTime() {
 
 function isHlsUrl(url) {
   return /\.m3u8(?:[?#]|$)/i.test(String(url || ''))
+}
+
+function shouldUseDashCompat() {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
+  const ua = String(navigator.userAgent || '').toLowerCase()
+  return /safari/.test(ua) && !/(chrome|crios|android|firefox|fxios|edgios)/.test(ua) && 'ManagedMediaSource' in window
 }
 
 function resolveSourceMode(url, type, explicitMode = '') {
@@ -470,6 +484,24 @@ function clearHlsStallWatchdog() {
   hlsStallTimer = null
 }
 
+function clearDashStartupWatchdog() {
+  if (dashStartupTimer !== null) clearTimeout(dashStartupTimer)
+  dashStartupTimer = null
+}
+
+function armDashStartupWatchdog() {
+  clearDashStartupWatchdog()
+  if (!art || sourceMode.value !== 'dash') return
+  const generation = sourceRequestGeneration
+  dashStartupTimer = setTimeout(() => {
+    dashStartupTimer = null
+    if (generation !== sourceRequestGeneration || cancelled || !art || sourceMode.value !== 'dash' || compat.value.active) return
+    const video = art.video
+    if (!video || video.readyState > 0 || Number.isFinite(video.duration)) return
+    fallbackCompat('DASH 初始化超时').catch(() => {})
+  }, DASH_STARTUP_TIMEOUT_MS)
+}
+
 function armHlsStallWatchdog() {
   if (hlsStallTimer !== null || !art || !art.video || art.video.paused || !['hls', 'dash'].includes(sourceMode.value)) return
   const generation = sourceRequestGeneration
@@ -573,7 +605,11 @@ function bindEvents() {
     clearHlsStallWatchdog()
     saveProgress(true)
   })
-  art.on('video:loadedmetadata', () => { if (isCurrent()) updateDurationLabel() })
+  art.on('video:loadedmetadata', () => {
+    if (!isCurrent()) return
+    clearDashStartupWatchdog()
+    updateDurationLabel()
+  })
   art.on('hls-error', () => {
     if (isCurrent() && sourceMode.value === 'hls' && !audioOnly.value) fallbackCompat('HLS 播放失败').catch(() => {})
   })
@@ -794,6 +830,7 @@ function applySubtitle(key) {
 async function fallbackCompat(reason) {
   const generation = sourceRequestGeneration
   if (compat.value.active || cancelled || fallbackAttemptGeneration === generation) return
+  clearDashStartupWatchdog()
   fallbackAttemptGeneration = generation
   clearHlsStallWatchdog()
   hlsStallActive = false
@@ -905,6 +942,7 @@ async function load() {
   const generation = ++loadGeneration
   sourceRequestGeneration += 1
   clearHlsStallWatchdog()
+  clearDashStartupWatchdog()
   hlsStallActive = false
   sourceMode.value = ''
   compat.value = { active: false, progress: 0, message: '' }

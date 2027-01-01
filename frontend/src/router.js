@@ -20,6 +20,11 @@ const routes = [
     meta: { title: '播放' }
   },
   {
+    path: '/:bvid(BV[a-zA-Z0-9]+)',
+    name: 'short-video',
+    redirect: (to) => ({ name: 'video', params: { bvid: to.params.bvid }, query: to.query, hash: to.hash })
+  },
+  {
     path: '/user/:mid',
     name: 'user',
     component: () => import('./pages/UserPage.vue'),

@@ -20,6 +20,7 @@ dev:
 
 test:
 	.venv/bin/python -m pytest -q
+	cd frontend && $(PNPM) test
 
 lint:
 	.venv/bin/python -m ruff check backend

@@ -57,3 +57,14 @@ def test_openapi_validation_errors_match_runtime_envelope():
             response = operation["responses"]["422"]
             assert response["description"] == "请求参数不正确"
             assert response["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/ErrorEnvelope"}
+
+
+def test_openapi_documents_common_error_envelopes():
+    spec = create_app().openapi()
+    statuses = {"400", "401", "403", "404", "409", "413", "422", "502"}
+    operation = spec["paths"]["/api/video/{bvid}/formats"]["get"]
+    assert statuses <= set(operation["responses"])
+    for status in statuses:
+        assert operation["responses"][status]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/ErrorEnvelope"
+        }

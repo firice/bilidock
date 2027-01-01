@@ -346,7 +346,7 @@ class TestAsrHelpers:
 
         redirected = asr_engine._headers_for_redirect(headers, current, target)
 
-        assert "yirujs.com" in BILIBILI_AUDIO_HOSTS
+        assert BILIBILI_AUDIO_HOSTS is None
         assert redirected["Referer"] == "https://www.bilibili.com/"
         assert redirected["User-Agent"] == "test"
 

@@ -377,8 +377,8 @@ export const api = {
   video: (bvid, p = 1, options) => get(`/api/video/${enc(bvid)}`, { p }, { timeout: 20000, ...options }),
   playurl: (bvid, { cid, qn, epId, bangumi = false }, options) =>
     get(`/api/video/${enc(bvid)}/playurl`, { cid, qn, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
-  formats: (bvid, { cid, qn, audio, page = 1, epId, bangumi = false } = {}, options) =>
-    get(`/api/video/${enc(bvid)}/formats`, { cid, qn, audio, page, ep_id: epId, bangumi: bangumi ? 1 : 0 }, { timeout: 25000, ...options }),
+  formats: (bvid, { cid, qn, audio, page = 1, epId, bangumi = false, sizes } = {}, options) =>
+    get(`/api/video/${enc(bvid)}/formats`, { cid, qn, audio, page, ep_id: epId, bangumi: bangumi ? 1 : 0, sizes }, { timeout: 25000, ...options }),
   mpd: (bvid, { cid, qn, audio, epId, bangumi = false }) =>
     `/api/video/${enc(bvid)}/mpd${buildQuery({ cid, qn, audio, ep_id: epId, bangumi: bangumi ? 1 : 0 })}`,
   streamUrl: (bvid, { cid, type = 'audio', qn, audioQn, page = 1, epId, bangumi = false } = {}) =>
@@ -396,8 +396,8 @@ export const api = {
     ),
   comments: (bvid, { sort = 'hot', offset = '', aid } = {}, options) =>
     get(`/api/video/${enc(bvid)}/comments`, { sort, offset, aid }, { timeout: 20000, ...options }),
-  commentReplies: (aid, { root, pn = 1 }, options) =>
-    get(`/api/comments/${enc(aid)}/replies`, { root, pn }, { timeout: 20000, ...options }),
+  commentReplies: (aid, { root, pn = 1, ps, pages }, options) =>
+    get(`/api/comments/${enc(aid)}/replies`, { root, pn, ps, pages }, { timeout: 20000, ...options }),
   subtitles: (bvid, { cid, aid }, options) =>
     get(`/api/video/${enc(bvid)}/subtitles`, { cid, aid }, { timeout: 20000, ...options }),
   subtitleUrl: (bvid, lan, { cid, aid }) =>
@@ -448,8 +448,9 @@ export const api = {
   deleteDownloadJob: (id) => del(`/api/download/jobs/${enc(id)}`),
   downloadFileUrl: (id) => `/api/download/jobs/${enc(id)}/file`,
 
-  translateModels: (options) => get('/api/asr/translate/models', null, { timeout: 20000, ...options }),
-  asrJobs: (options) => get('/api/asr/jobs', null, { timeout: 12000, ...options }),
+  translateModels: ({ refresh = false } = {}, options) =>
+    get('/api/asr/translate/models', { refresh: refresh ? 1 : undefined }, { timeout: 20000, ...options }),
+  asrJobs: ({ limit = 50, ...options } = {}) => get('/api/asr/jobs', { limit }, { timeout: 12000, ...options }),
   asrJob: (id, options) => get(`/api/asr/jobs/${enc(id)}`, null, { timeout: 15000, ...options }),
   asrCreate: (payload) => post('/api/asr/jobs', payload),
   asrBatch: (payload) => post('/api/asr/batch', payload, { timeout: 120000 }),
